@@ -2,6 +2,8 @@
 
 Part of the Ultra Creative Suite, by Demir Ajvazi.
 
+[![Ultra Uninstaller on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-color.svg)](https://alternativeto.net/software/ultra-uninstaller/about/)
+
 An accessible Windows uninstaller/cleaner built for screen reader users (JAWS, NVDA)
 first. Its flagship feature is the **Force Uninstall engine**: many installers ship
 their own uninstall GUI that is not accessible, which can leave a screen reader user
