@@ -9,6 +9,9 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // Every list in the app sizes its columns to their content (no "…" cut-offs).
+        GridViewAutoFit.Register();
+
         // Pick the language before any window is created, so every label, menu and
         // screen reader name comes up in that language from the very first frame.
         L.SetLanguage(LanguageSettings.Load());

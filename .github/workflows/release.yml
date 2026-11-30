@@ -33,6 +33,9 @@ jobs:
       - name: Restore
         run: dotnet restore UltraUninstaller.sln
 
+      - name: Test
+        run: dotnet test UltraUninstaller.sln -c Release --no-restore
+
       - name: Publish UltraUninstaller (self-contained, single file)
         run: >
           dotnet publish src/UltraUninstaller.App/UltraUninstaller.App.csproj

@@ -1,38 +1,28 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Xml.Linq;
 using Microsoft.Win32;
-using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Localization;
+using UltraUninstaller.Core.Models;
 
 namespace UltraUninstaller.Core.Services;
 
 public sealed record StartupToggleOutcome(bool Success, string? Error);
+public sealed record StartupDeleteOutcome(bool Success, string? Error, string? BackupPath);
 
 /// <summary>
 /// Scans every common place something can launch itself at boot or logon - not just
 /// the registry Run keys most basic startup managers stop at - and lets the user
-/// enable/disable each one.
-///
-/// Registry Run entries and Startup-folder shortcuts are enabled/disabled through the
-/// same "StartupApproved" switch Task Manager and Settings → Apps → Startup use, so a
-/// change made here shows up there too (and the other way round). Earlier versions
-/// renamed the Run value instead - but Windows runs every value in a Run key whatever
-/// its name, so that "disable" never actually stopped anything; those old renamed
-/// values are converted automatically on the next scan. Scheduled tasks use schtasks,
-/// and services are switched between Automatic and Manual, with a small record of
-/// which services UltraUninstaller itself set to Manual so they stay in the list and
-/// can be switched back.
+/// enable/disable or delete entries safely.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class StartupManagerService
 {
-    /// <summary>Legacy (pre-1.1) disable marker - kept only so old entries can be recognized and converted.</summary>
     private const string DisabledValuePrefix = "UltraUninstallerDisabled_";
-
-    /// <summary>Legacy (pre-1.1) holding folder for disabled Startup-folder shortcuts - still honored and cleaned up.</summary>
     private const string DisabledShortcutFolderName = "Disabled by UltraUninstaller";
-
     private const string StartupApprovedPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
     private const string OwnServiceRecordPath = @"SOFTWARE\UltraUninstaller\ServicesSetToManual";
 
@@ -46,6 +36,13 @@ public sealed class StartupManagerService
     private const string RunKeySubPath64 = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string RunKeySubPathWow = @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
     private const string ServicesKeyPath = @"SYSTEM\CurrentControlSet\Services";
+
+    private readonly BackupService _backup;
+
+    public StartupManagerService(BackupService? backup = null)
+    {
+        _backup = backup ?? new BackupService();
+    }
 
     public async Task<IReadOnlyList<StartupItem>> ScanAsync(IProgress<string>? progress = null, CancellationToken cancellationToken = default)
     {
@@ -91,6 +88,30 @@ public sealed class StartupManagerService
         }
     }
 
+    /// <summary>
+    /// Permanently removes a startup entry (with a .reg backup first for Registry Run
+    /// entries, Recycle Bin for Startup folder shortcuts, and schtasks /Delete for tasks).
+    /// Windows services are refused to avoid breaking system stability.
+    /// </summary>
+    public async Task<StartupDeleteOutcome> DeleteAsync(StartupItem item)
+    {
+        try
+        {
+            return item.Source switch
+            {
+                StartupSource.RegistryRun => await DeleteRegistryRunAsync(item),
+                StartupSource.StartupFolder => await Task.Run(() => DeleteStartupFolderShortcut(item)),
+                StartupSource.ScheduledTask => await DeleteScheduledTaskAsync(item),
+                StartupSource.AutoStartService => new StartupDeleteOutcome(false, L.T("Windows services cannot be deleted here. Disable the service instead."), null),
+                _ => new StartupDeleteOutcome(false, L.T("Unknown startup source."), null),
+            };
+        }
+        catch (Exception ex)
+        {
+            return new StartupDeleteOutcome(false, ex.Message, null);
+        }
+    }
+
     // ================= Registry Run =================
 
     private static IReadOnlyList<StartupItem> ScanRegistryRun()
@@ -102,9 +123,6 @@ public sealed class StartupManagerService
             var subPath = scope == RegistryScope.LocalMachine32OnWow64 ? RunKeySubPathWow : RunKeySubPath64;
 
             using var baseKey = RegistryKey.OpenBaseKey(hive, view);
-
-            // Old versions "disabled" by renaming the value, which never actually worked.
-            // Convert those now: put the real name back and switch it off properly.
             MigrateLegacyRenamedRunValues(baseKey, subPath, scope);
 
             using var runKey = baseKey.OpenSubKey(subPath);
@@ -116,8 +134,6 @@ public sealed class StartupManagerService
                 if (runKey.GetValue(valueName) is not string rawCommand || string.IsNullOrWhiteSpace(rawCommand))
                     continue;
 
-                // If a legacy value couldn't be converted (e.g. no admin rights for HKLM),
-                // it is still RUNNING at every logon - so report it honestly as enabled.
                 var displayName = valueName.StartsWith(DisabledValuePrefix, StringComparison.Ordinal)
                     ? valueName[DisabledValuePrefix.Length..]
                     : valueName;
@@ -137,7 +153,7 @@ public sealed class StartupManagerService
                     IsSigned = fileInfo.IsSigned,
                     IsInUnusualLocation = fileInfo.IsInUnusualLocation,
                     IsEnabled = !isDisabled,
-                    Identifier = valueName, // the ACTUAL current value name (may carry the disabled prefix)
+                    Identifier = valueName,
                     Scope = scope,
                 });
             }
@@ -151,14 +167,7 @@ public sealed class StartupManagerService
         if (item.Scope is not RegistryScope scope)
             return new StartupToggleOutcome(false, L.T("Missing registry scope."));
 
-        var subPath = scope == RegistryScope.LocalMachine32OnWow64 ? RunKeySubPathWow : RunKeySubPath64;
-        var (hive, view) = scope switch
-        {
-            RegistryScope.LocalMachine64 => (RegistryHive.LocalMachine, RegistryView.Registry64),
-            RegistryScope.LocalMachine32OnWow64 => (RegistryHive.LocalMachine, RegistryView.Registry32),
-            RegistryScope.CurrentUser => (RegistryHive.CurrentUser, RegistryView.Registry64),
-            _ => throw new ArgumentOutOfRangeException(),
-        };
+        var (hive, view, subPath) = ResolveRunLocation(scope);
 
         using var baseKey = RegistryKey.OpenBaseKey(hive, view);
         using var runKey = baseKey.OpenSubKey(subPath, writable: true);
@@ -167,7 +176,6 @@ public sealed class StartupManagerService
 
         var valueName = item.Identifier;
 
-        // A legacy renamed value that couldn't be converted during the scan: put its real name back first.
         if (valueName.StartsWith(DisabledValuePrefix, StringComparison.Ordinal))
         {
             var data = runKey.GetValue(valueName);
@@ -188,6 +196,40 @@ public sealed class StartupManagerService
         return new StartupToggleOutcome(true, null);
     }
 
+    private async Task<StartupDeleteOutcome> DeleteRegistryRunAsync(StartupItem item)
+    {
+        if (item.Scope is not RegistryScope scope)
+            return new StartupDeleteOutcome(false, L.T("Missing registry scope."), null);
+
+        var (hive, view, subPath) = ResolveRunLocation(scope);
+        var hiveName = hive == RegistryHive.LocalMachine ? "HKEY_LOCAL_MACHINE" : "HKEY_CURRENT_USER";
+        var fullPath = $@"{hiveName}\{subPath}";
+
+        var backupOutcome = await _backup.ExportRegistryKeyAsync(fullPath, $"Startup_{item.Name}");
+        if (!backupOutcome.Success)
+        {
+            return new StartupDeleteOutcome(false,
+                L.F("Nothing was changed, because the backup could not be created first: {0}", backupOutcome.Message ?? L.T("reg.exe export failed.")),
+                null);
+        }
+
+        using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+        using var runKey = baseKey.OpenSubKey(subPath, writable: true);
+        if (runKey is null)
+            return new StartupDeleteOutcome(false, L.T("Run key not found."), backupOutcome.Path);
+
+        runKey.DeleteValue(item.Identifier, throwOnMissingValue: false);
+        return new StartupDeleteOutcome(true, null, backupOutcome.Path);
+    }
+
+    private static (RegistryHive Hive, RegistryView View, string SubPath) ResolveRunLocation(RegistryScope scope) => scope switch
+    {
+        RegistryScope.LocalMachine64 => (RegistryHive.LocalMachine, RegistryView.Registry64, RunKeySubPath64),
+        RegistryScope.LocalMachine32OnWow64 => (RegistryHive.LocalMachine, RegistryView.Registry32, RunKeySubPathWow),
+        RegistryScope.CurrentUser => (RegistryHive.CurrentUser, RegistryView.Registry64, RunKeySubPath64),
+        _ => throw new ArgumentOutOfRangeException(nameof(scope)),
+    };
+
     // ================= Startup folder =================
 
     private static IReadOnlyList<StartupItem> ScanStartupFolder()
@@ -203,16 +245,12 @@ public sealed class StartupManagerService
         {
             var approvedHive = IsCommonStartupFolder(root) ? RegistryHive.LocalMachine : RegistryHive.CurrentUser;
 
-            // Shortcuts directly in the Startup folder (Windows does not recurse into subfolders).
-            // Whether each one actually runs is decided by its StartupApproved switch.
             foreach (var shortcut in SafeGetFiles(root, "*.lnk"))
             {
                 var disabled = IsApprovedDisabled(approvedHive, "StartupFolder", Path.GetFileName(shortcut));
                 items.Add(BuildStartupFolderItem(shortcut, isEnabled: !disabled));
             }
 
-            // Legacy (pre-1.1) disabled items: shortcuts moved into our old holding subfolder.
-            // These genuinely don't run, so they're listed as disabled and enabling moves them back.
             var disabledFolder = Path.Combine(root, DisabledShortcutFolderName);
             if (Directory.Exists(disabledFolder))
             {
@@ -226,7 +264,7 @@ public sealed class StartupManagerService
 
     private static StartupItem BuildStartupFolderItem(string shortcutPath, bool isEnabled)
     {
-        var targetPath = TryResolveShortcutTarget(shortcutPath);
+        var targetPath = ShortcutHelper.TryResolveTarget(shortcutPath);
         var fileInfo = TryGetFileInfo(targetPath);
         var name = Path.GetFileNameWithoutExtension(shortcutPath);
 
@@ -240,7 +278,7 @@ public sealed class StartupManagerService
             IsSigned = fileInfo.IsSigned,
             IsInUnusualLocation = fileInfo.IsInUnusualLocation,
             IsEnabled = isEnabled,
-            Identifier = shortcutPath, // current full path to the .lnk file, wherever it currently sits
+            Identifier = shortcutPath,
         };
     }
 
@@ -260,9 +298,8 @@ public sealed class StartupManagerService
 
         if (isInLegacyHoldingFolder)
         {
-            // Bring it back into the real Startup folder, then let StartupApproved decide.
             var destination = Path.Combine(startupRoot, fileName);
-            File.Move(currentPath, destination, overwrite: false);
+            File.Move(currentPath, destination, overwrite: true);
             TryDeleteEmptyFolder(Path.GetDirectoryName(currentPath)!);
         }
 
@@ -271,15 +308,120 @@ public sealed class StartupManagerService
         return new StartupToggleOutcome(true, null);
     }
 
+    private static StartupDeleteOutcome DeleteStartupFolderShortcut(StartupItem item)
+    {
+        if (!File.Exists(item.Identifier))
+            return new StartupDeleteOutcome(true, null, null);
+
+        var (ok, error) = ShellRecycleBin.SendToRecycleBin(item.Identifier);
+        return ok
+            ? new StartupDeleteOutcome(true, null, null)
+            : new StartupDeleteOutcome(false, error, null);
+    }
+
     // ================= Scheduled Tasks =================
 
     private async Task<IReadOnlyList<StartupItem>> ScanScheduledTasksAsync(IProgress<string>? progress, CancellationToken cancellationToken)
     {
+        // One bulk dump of all task definitions via `/Query /XML ONE` takes ~1s instead of
+        // spawning schtasks.exe 150-200 times sequentially.
+        var bulkResult = await ProcessRunner.RunAsync("schtasks.exe", "/Query /XML ONE", TimeSpan.FromSeconds(30), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (bulkResult.ExitCode == 0 && !string.IsNullOrWhiteSpace(bulkResult.StandardOutput))
+        {
+            var parsed = ParseBulkScheduledTasksXml(bulkResult.StandardOutput);
+            if (parsed is not null)
+                return parsed;
+        }
+
+        // Fallback to per-task query if the OS version didn't support `/XML ONE`.
+        return await ScanScheduledTasksLegacyAsync(progress, cancellationToken);
+    }
+
+    internal static IReadOnlyList<StartupItem>? ParseBulkScheduledTasksXml(string xml)
+    {
+        try
+        {
+            var doc = XDocument.Parse(xml, LoadOptions.None);
+            if (doc.Root is null)
+                return null;
+
+            var items = new List<StartupItem>();
+            foreach (var taskElement in doc.Root.Elements().Where(e => e.Name.LocalName == "Task"))
+            {
+                var item = TryBuildScheduledTaskItem(taskElement);
+                if (item is not null)
+                    items.Add(item);
+            }
+
+            return items;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static StartupItem? TryBuildScheduledTaskItem(XElement taskElement)
+    {
+        var triggers = taskElement.Elements().FirstOrDefault(e => e.Name.LocalName == "Triggers");
+        if (triggers is null)
+            return null;
+
+        var logonTriggers = triggers.Elements().Where(e => e.Name.LocalName == "LogonTrigger").ToList();
+        if (logonTriggers.Count == 0)
+            return null;
+
+        var regInfo = taskElement.Elements().FirstOrDefault(e => e.Name.LocalName == "RegistrationInfo");
+        var uri = regInfo?.Elements().FirstOrDefault(e => e.Name.LocalName == "URI")?.Value?.Trim();
+        if (string.IsNullOrWhiteSpace(uri))
+            return null;
+
+        var settings = taskElement.Elements().FirstOrDefault(e => e.Name.LocalName == "Settings");
+        var settingsEnabledText = settings?.Elements().FirstOrDefault(e => e.Name.LocalName == "Enabled")?.Value?.Trim();
+        var settingsEnabled = !string.Equals(settingsEnabledText, "false", StringComparison.OrdinalIgnoreCase);
+
+        var anyLogonTriggerEnabled = logonTriggers.Any(t =>
+        {
+            var tEnabled = t.Elements().FirstOrDefault(e => e.Name.LocalName == "Enabled")?.Value?.Trim();
+            return !string.Equals(tEnabled, "false", StringComparison.OrdinalIgnoreCase);
+        });
+
+        var isEnabled = settingsEnabled && anyLogonTriggerEnabled;
+
+        var actions = taskElement.Elements().FirstOrDefault(e => e.Name.LocalName == "Actions");
+        var exec = actions?.Elements().FirstOrDefault(e => e.Name.LocalName == "Exec");
+        var command = exec?.Elements().FirstOrDefault(e => e.Name.LocalName == "Command")?.Value?.Trim();
+        if (!string.IsNullOrEmpty(command))
+            command = command.Trim('"');
+
+        var description = regInfo?.Elements().FirstOrDefault(e => e.Name.LocalName == "Description")?.Value?.Trim();
+        var author = regInfo?.Elements().FirstOrDefault(e => e.Name.LocalName == "Author")?.Value?.Trim();
+
+        var fileInfo = TryGetFileInfo(command);
+
+        return new StartupItem
+        {
+            Source = StartupSource.ScheduledTask,
+            Name = uri.TrimStart('\\'),
+            Description = string.IsNullOrWhiteSpace(description) ? fileInfo.Description : description,
+            Publisher = string.IsNullOrWhiteSpace(author) ? fileInfo.Publisher : author,
+            FilePath = string.IsNullOrWhiteSpace(command) ? null : command,
+            IsSigned = fileInfo.IsSigned,
+            IsInUnusualLocation = fileInfo.IsInUnusualLocation,
+            IsEnabled = isEnabled,
+            Identifier = uri,
+        };
+    }
+
+    private async Task<IReadOnlyList<StartupItem>> ScanScheduledTasksLegacyAsync(IProgress<string>? progress, CancellationToken cancellationToken)
+    {
         var items = new List<StartupItem>();
 
-        var listResult = await RunProcessAsync("schtasks.exe", "/Query /FO CSV /NH", TimeSpan.FromSeconds(30));
+        var listResult = await RunProcessAsync("schtasks.exe", "/Query /FO CSV /NH", TimeSpan.FromSeconds(30), cancellationToken);
         if (listResult.ExitCode != 0 || listResult.Output is null)
-            return items; // schtasks not available or failed - treat as "nothing found" rather than an error, this source is a bonus, not core.
+            return items;
 
         var taskNames = listResult.Output
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -295,29 +437,24 @@ public sealed class StartupManagerService
             var taskName = taskNames[i];
             progress?.Report(L.F("Checking scheduled task {0} of {1}: {2}", i + 1, taskNames.Count, taskName));
 
-            var xmlResult = await RunProcessAsync("schtasks.exe", $"/Query /TN \"{taskName}\" /XML", TimeSpan.FromSeconds(10));
+            var xmlResult = await RunProcessAsync("schtasks.exe", $"/Query /TN \"{taskName}\" /XML", TimeSpan.FromSeconds(10), cancellationToken);
             if (xmlResult.ExitCode != 0 || xmlResult.Output is null)
                 continue;
 
-            if (!xmlResult.Output.Contains("<LogonTrigger", StringComparison.OrdinalIgnoreCase))
-                continue; // Only tasks that actually trigger at logon count as "startup" items.
-
-            var isEnabled = !xmlResult.Output.Contains("<Enabled>false</Enabled>", StringComparison.OrdinalIgnoreCase);
-            var command = ExtractXmlValue(xmlResult.Output, "Command");
-            var fileInfo = TryGetFileInfo(command);
-
-            items.Add(new StartupItem
+            try
             {
-                Source = StartupSource.ScheduledTask,
-                Name = taskName.TrimStart('\\'),
-                Description = ExtractXmlValue(xmlResult.Output, "Description"),
-                Publisher = ExtractXmlValue(xmlResult.Output, "Author") ?? fileInfo.Publisher,
-                FilePath = command,
-                IsSigned = fileInfo.IsSigned,
-                IsInUnusualLocation = fileInfo.IsInUnusualLocation,
-                IsEnabled = isEnabled,
-                Identifier = taskName,
-            });
+                var doc = XDocument.Parse(xmlResult.Output, LoadOptions.None);
+                if (doc.Root is null)
+                    continue;
+
+                var item = TryBuildScheduledTaskItem(doc.Root);
+                if (item is not null)
+                    items.Add(item);
+            }
+            catch
+            {
+                // Skip unparseable task XML.
+            }
         }
 
         return items;
@@ -332,6 +469,16 @@ public sealed class StartupManagerService
             : new StartupToggleOutcome(false, string.IsNullOrWhiteSpace(result.Output)
                 ? L.F("schtasks exited with code {0}.", result.ExitCode)
                 : result.Output.Trim());
+    }
+
+    private static async Task<StartupDeleteOutcome> DeleteScheduledTaskAsync(StartupItem item)
+    {
+        var result = await RunProcessAsync("schtasks.exe", $"/Delete /TN \"{item.Identifier}\" /F", TimeSpan.FromSeconds(15));
+        return result.ExitCode == 0
+            ? new StartupDeleteOutcome(true, null, null)
+            : new StartupDeleteOutcome(false, string.IsNullOrWhiteSpace(result.Output)
+                ? L.F("schtasks exited with code {0}.", result.ExitCode)
+                : result.Output.Trim(), null);
     }
 
     // ================= Auto-start Services =================
@@ -356,8 +503,6 @@ public sealed class StartupManagerService
             var start = serviceKey.GetValue("Start") as int?;
             var type = serviceKey.GetValue("Type") as int?;
 
-            // Only Win32 services (not drivers) that are set to Automatic (2) are "startup impact" candidates,
-            // plus the ones UltraUninstaller itself switched to Manual (3), so they stay listed and can be switched back.
             const int SERVICE_WIN32_OWN_PROCESS = 0x10;
             const int SERVICE_WIN32_SHARE_PROCESS = 0x20;
             if (type is null || (type & (SERVICE_WIN32_OWN_PROCESS | SERVICE_WIN32_SHARE_PROCESS)) == 0)
@@ -367,9 +512,13 @@ public sealed class StartupManagerService
             if (start != 2 && !setToManualByUs)
                 continue;
 
-            var displayName = serviceKey.GetValue("DisplayName") as string ?? serviceName;
-            var description = serviceKey.GetValue("Description") as string;
-            var imagePath = serviceKey.GetValue("ImagePath") as string;
+            var rawDisplayName = serviceKey.GetValue("DisplayName") as string;
+            var displayName = ResolveIndirectString(rawDisplayName) ?? serviceName;
+
+            var rawDescription = serviceKey.GetValue("Description") as string;
+            var description = ResolveIndirectString(rawDescription);
+
+            var imagePath = NormalizeServiceImagePath(serviceKey.GetValue("ImagePath") as string);
             var (exePath, _) = string.IsNullOrWhiteSpace(imagePath) ? (null, null) : InstallerTypeDetector.SplitCommandLine(imagePath);
             var fileInfo = TryGetFileInfo(exePath);
 
@@ -390,6 +539,45 @@ public sealed class StartupManagerService
         return items;
     }
 
+    private static string? NormalizeServiceImagePath(string? imagePath)
+    {
+        if (string.IsNullOrWhiteSpace(imagePath))
+            return null;
+
+        var trimmed = imagePath.Trim();
+        var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+
+        if (trimmed.StartsWith(@"\SystemRoot\", StringComparison.OrdinalIgnoreCase))
+            return Path.Combine(windowsDir, trimmed[@"\SystemRoot\".Length..]);
+
+        if (trimmed.StartsWith(@"SystemRoot\", StringComparison.OrdinalIgnoreCase))
+            return Path.Combine(windowsDir, trimmed[@"SystemRoot\".Length..]);
+
+        if (trimmed.StartsWith(@"system32\", StringComparison.OrdinalIgnoreCase))
+            return Path.Combine(windowsDir, trimmed);
+
+        return trimmed;
+    }
+
+    private static string? ResolveIndirectString(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        if (!value.StartsWith('@'))
+            return value;
+
+        var buffer = new StringBuilder(512);
+        var hr = SHLoadIndirectString(value, buffer, (uint)buffer.Capacity, IntPtr.Zero);
+        if (hr == 0 && buffer.Length > 0)
+            return buffer.ToString();
+
+        return null;
+    }
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHLoadIndirectString(string pszSource, StringBuilder pszOutBuf, uint cchOutBuf, IntPtr ppvReserved);
+
     private static StartupToggleOutcome ToggleService(StartupItem item, bool enable)
     {
         using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
@@ -397,12 +585,8 @@ public sealed class StartupManagerService
         if (serviceKey is null)
             return new StartupToggleOutcome(false, L.T("Service registry key no longer exists."));
 
-        // Automatic (2) <-> Manual (3). We deliberately never write Disabled (4) from here -
-        // Manual is the standard, safe way to stop something auto-starting while leaving it
-        // able to start on demand if something else genuinely needs it.
         serviceKey.SetValue("Start", enable ? 2 : 3, RegistryValueKind.DWord);
 
-        // Remember which services we switched to Manual, so the next scan still lists them (as disabled).
         using var recordKey = baseKey.CreateSubKey(OwnServiceRecordPath, writable: true);
         if (enable)
             recordKey.DeleteValue(item.Identifier, throwOnMissingValue: false);
@@ -412,11 +596,7 @@ public sealed class StartupManagerService
         return new StartupToggleOutcome(true, null);
     }
 
-    // ================= StartupApproved (the switch Task Manager uses) =================
-    //
-    // Each entry is a 12-byte REG_BINARY value named after the Run value (or the shortcut's
-    // file name): first byte 02 = enabled, 03 = disabled (odd = disabled in general), the
-    // last 8 bytes are the FILETIME when it was disabled. A missing value means enabled.
+    // ================= StartupApproved =================
 
     private static RegistryHive ApprovedHive(RegistryScope scope) =>
         scope == RegistryScope.CurrentUser ? RegistryHive.CurrentUser : RegistryHive.LocalMachine;
@@ -480,8 +660,7 @@ public sealed class StartupManagerService
         }
         catch
         {
-            // No write access (e.g. HKLM without admin rights) - the entry is listed as enabled
-            // (which is the truth) and gets converted when the user toggles it.
+            // No write access (e.g. HKLM without admin rights)
         }
     }
 
@@ -533,7 +712,7 @@ public sealed class StartupManagerService
 
         string? description = null;
         string? publisher = null;
-        bool? isSigned = null;
+        bool? isSigned;
 
         try
         {
@@ -543,7 +722,7 @@ public sealed class StartupManagerService
         }
         catch
         {
-            // No/unreadable version info - not every executable has one, that's normal.
+            // No/unreadable version info
         }
 
         try
@@ -553,7 +732,7 @@ public sealed class StartupManagerService
         }
         catch
         {
-            isSigned = false; // Genuinely unsigned, or we couldn't verify - treat the same for display purposes.
+            isSigned = false;
         }
 
         var lowerPath = filePath.ToLowerInvariant();
@@ -563,35 +742,13 @@ public sealed class StartupManagerService
         return new FileInfoSummary(description, publisher, isSigned, isUnusual);
     }
 
-    private static string? TryResolveShortcutTarget(string shortcutPath)
-    {
-        try
-        {
-            var shellType = Type.GetTypeFromProgID("WScript.Shell");
-            if (shellType is null)
-                return null;
-
-            dynamic? shell = Activator.CreateInstance(shellType);
-            if (shell is null)
-                return null;
-
-            dynamic shortcut = shell.CreateShortcut(shortcutPath);
-            string target = shortcut.TargetPath;
-            return string.IsNullOrWhiteSpace(target) ? null : target;
-        }
-        catch
-        {
-            return null; // Best-effort - the shortcut file name alone is still shown even if we can't resolve its target.
-        }
-    }
-
     private static IEnumerable<string> SafeGetFiles(string path, string pattern)
     {
         try { return Directory.GetFiles(path, pattern); }
         catch { return Array.Empty<string>(); }
     }
 
-    private static string ParseFirstCsvField(string csvLine)
+    internal static string ParseFirstCsvField(string csvLine)
     {
         if (string.IsNullOrEmpty(csvLine))
             return string.Empty;
@@ -607,26 +764,15 @@ public sealed class StartupManagerService
         return comma > 0 ? trimmed[..comma] : trimmed;
     }
 
-    private static string? ExtractXmlValue(string xml, string tagName)
+    private static async Task<(int ExitCode, string? Output)> RunProcessAsync(
+        string fileName,
+        string arguments,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
     {
-        var openTag = $"<{tagName}>";
-        var closeTag = $"</{tagName}>";
-        var start = xml.IndexOf(openTag, StringComparison.OrdinalIgnoreCase);
-        if (start < 0)
-            return null;
-
-        start += openTag.Length;
-        var end = xml.IndexOf(closeTag, start, StringComparison.OrdinalIgnoreCase);
-        if (end < 0)
-            return null;
-
-        var value = xml[start..end].Trim();
-        return string.IsNullOrWhiteSpace(value) ? null : System.Net.WebUtility.HtmlDecode(value);
-    }
-
-    private static async Task<(int ExitCode, string? Output)> RunProcessAsync(string fileName, string arguments, TimeSpan timeout)
-    {
-        var result = await ProcessRunner.RunAsync(fileName, arguments, timeout);
-        return result.TimedOut ? (-1, null) : (result.ExitCode, result.ExitCode == 0 ? result.StandardOutput : result.CombinedOutput);
+        var result = await ProcessRunner.RunAsync(fileName, arguments, timeout, cancellationToken);
+        return result.TimedOut || result.Cancelled
+            ? (-1, null)
+            : (result.ExitCode, result.ExitCode == 0 ? result.StandardOutput : result.CombinedOutput);
     }
 }

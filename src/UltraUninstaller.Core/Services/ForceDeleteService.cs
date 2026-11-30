@@ -1,7 +1,6 @@
-using System.Diagnostics;
 using System.Runtime.Versioning;
-using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Localization;
+using UltraUninstaller.Core.Models;
 
 namespace UltraUninstaller.Core.Services;
 
@@ -104,7 +103,7 @@ public sealed class ForceDeleteService
         Report(L.T("Attempting a permanent delete (this bypasses the Recycle Bin)"), OperationStepStatus.Started);
         try
         {
-            await Task.Run(() => Directory.Delete(path, recursive: true));
+            await Task.Run(() => SafeFileOperations.DeleteDirectorySafely(path));
             Report(L.T("Permanently deleted."), OperationStepStatus.Succeeded);
             return new ForceDeleteResult { Success = true, LayerUsed = ForceDeleteLayer.PermanentDelete, Steps = steps };
         }
@@ -134,22 +133,12 @@ public sealed class ForceDeleteService
         };
     }
 
-    /// <summary>
-    /// Tries to detach a Windows image mounted at exactly this path via DISM's
-    /// Unmount-Image /Discard - the precise, targeted fix for "this is a WinPE/WIM
-    /// mount folder I forgot to clean up".
-    /// </summary>
     private static async Task<(bool Success, string? Message)> TryUnmountImageAsync(string path)
     {
         var result = await RunProcessAsync("dism.exe", $"/Unmount-Image /MountDir:\"{path}\" /Discard", TimeSpan.FromMinutes(2));
         return (result.ExitCode == 0, result.Output);
     }
 
-    /// <summary>
-    /// System-wide cleanup of ALL orphaned Windows image mount points - the standard
-    /// fix when a specific mount is too old/orphaned for DISM to still recognize it
-    /// as trackable, which is common for mounts left over "from who knows when".
-    /// </summary>
     private static async Task<(bool Success, string? Message)> RunCleanupMountpointsAsync()
     {
         var result = await RunProcessAsync("dism.exe", "/Cleanup-Mountpoints", TimeSpan.FromMinutes(3));

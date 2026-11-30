@@ -30,7 +30,13 @@
                     <GridViewColumn Header="{l:Tr 'Category'}" Width="220" DisplayMemberBinding="{Binding DisplayName}"/>
                     <GridViewColumn Header="{l:Tr 'Size'}" Width="90" DisplayMemberBinding="{Binding SizeDisplay}"/>
                     <GridViewColumn Header="{l:Tr 'Items'}" Width="70" DisplayMemberBinding="{Binding FileCount}"/>
-                    <GridViewColumn Header="{l:Tr 'Description'}" Width="420" DisplayMemberBinding="{Binding Description}"/>
+                    <GridViewColumn Header="{l:Tr 'Description'}" Width="420">
+                        <GridViewColumn.CellTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Description}" TextWrapping="Wrap" Margin="0,2"/>
+                            </DataTemplate>
+                        </GridViewColumn.CellTemplate>
+                    </GridViewColumn>
                 </GridView>
             </ListView.View>
             <ListView.ItemContainerStyle>

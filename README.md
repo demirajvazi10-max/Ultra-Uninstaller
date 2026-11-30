@@ -2,14 +2,21 @@
 
 Part of the Ultra Creative Suite, by Demir Ajvazi.
 
-[![Ultra Uninstaller on AlternativeTo](https://alternativeto.net/static/badges/badge-compact-color.svg)](https://alternativeto.net/software/ultra-uninstaller/about/)
-
 An accessible Windows uninstaller/cleaner built for screen reader users (JAWS, NVDA)
 first. Its flagship feature is the **Force Uninstall engine**: many installers ship
 their own uninstall GUI that is not accessible, which can leave a screen reader user
 completely unable to remove a program through normal means. UltraUninstaller reads
 the same registry data those GUIs use, and drives the removal silently — no
 inaccessible window ever needs to appear.
+## Screenshots
+
+![UltraUninstaller main window: installed programs with publisher, version, size, install date, installer type and install location](screenshots/ultra-uninstaller-1-main.png)
+
+![System Health: the overall score and the table of what affected it](screenshots/ultra-uninstaller-2-system-health.png)
+
+![Junk Cleaner after a scan: categories of junk files with their sizes and descriptions](screenshots/ultra-uninstaller-3-junk-cleaner.png)
+
+![Disk Space Analyzer: folders sorted by size with their share of the scanned folder](screenshots/ultra-uninstaller-4-disk-analyzer.png)
 
 ## Current status
 
@@ -436,6 +443,8 @@ on your machine — CapCut is a good first real-world test case for Force Uninst
   with the keyboard (Ctrl+Space to toggle a row), each with a right-click/Menu-key
   context menu for their actions. `DataGrid` was tried for the Disk Analyzer's
   multi-select but did not read reliably with JAWS in practice — see the note above.
+- Every list (programs, folders, junk, registry, startup, health factors) sizes its
+  columns to their content, so long names, publishers and paths are never cut off.
 - Status updates are posted to an `AutomationProperties.LiveSetting="Assertive"`
   text region, so screen readers announce each step as it happens.
 - All interactive controls have explicit `AutomationProperties.Name` values and

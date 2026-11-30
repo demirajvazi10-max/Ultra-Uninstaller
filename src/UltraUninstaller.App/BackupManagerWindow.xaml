@@ -1,0 +1,70 @@
+<Window x:Class="UltraUninstaller.App.BackupManagerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:l="clr-namespace:UltraUninstaller.App"
+        Title="{l:Tr 'Backup Manager - UltraUninstaller'}"
+        Height="620" Width="900"
+        MinHeight="440" MinWidth="620">
+
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="90"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
+            <Button x:Name="RefreshButton" Content="{l:Tr '_Refresh list'}" Click="RefreshButton_Click"
+                    AutomationProperties.Name="{l:Tr 'Refresh backup list'}"/>
+            <Button x:Name="OpenFolderButton" Content="{l:Tr '_Open backup folder'}" Click="OpenFolderButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Open backup folder in File Explorer'}"/>
+        </StackPanel>
+
+        <ListView x:Name="BackupsListView" Grid.Row="1"
+                  AutomationProperties.Name="{l:Tr 'Saved backups'}"
+                  SelectionMode="Extended"
+                  VirtualizingPanel.IsVirtualizing="False"
+                  SelectionChanged="BackupsListView_SelectionChanged">
+            <ListView.View>
+                <GridView>
+                    <GridViewColumn Header="{l:Tr 'Name'}" Width="300" DisplayMemberBinding="{Binding Name}"/>
+                    <GridViewColumn Header="{l:Tr 'Type'}" Width="180" DisplayMemberBinding="{Binding KindDisplay}"/>
+                    <GridViewColumn Header="{l:Tr 'Created'}" Width="160" DisplayMemberBinding="{Binding CreatedDisplay}"/>
+                    <GridViewColumn Header="{l:Tr 'Size'}" Width="100" DisplayMemberBinding="{Binding SizeDisplay}"/>
+                </GridView>
+            </ListView.View>
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="AutomationProperties.Name" Value="{Binding AutomationName}"/>
+                </Style>
+            </ListView.ItemContainerStyle>
+            <ListView.ContextMenu>
+                <ContextMenu>
+                    <MenuItem Header="{l:Tr '_Restore registry backup'}" Click="ContextRestore_Click"
+                              AutomationProperties.Name="{l:Tr 'Restore selected registry backup'}"/>
+                    <MenuItem Header="{l:Tr '_Delete selected backups'}" Click="ContextDelete_Click"
+                              AutomationProperties.Name="{l:Tr 'Delete selected backups'}"/>
+                </ContextMenu>
+            </ListView.ContextMenu>
+        </ListView>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,8,0,8">
+            <Button x:Name="RestoreButton" Content="{l:Tr '_Restore registry backup'}" Click="RestoreButton_Click"
+                    AutomationProperties.Name="{l:Tr 'Restore selected registry backup'}" IsEnabled="False"/>
+            <Button x:Name="DeleteButton" Content="{l:Tr '_Delete selected backups'}" Click="DeleteButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Delete selected backups'}" IsEnabled="False"/>
+        </StackPanel>
+
+        <TextBlock x:Name="StatusText" Grid.Row="3" FontWeight="Bold" Margin="0,0,0,4"
+                   AutomationProperties.Name="{l:Tr 'Current status'}"
+                   AutomationProperties.LiveSetting="Assertive"
+                   Text="{l:Tr 'Ready.'}"/>
+
+        <ListBox x:Name="StepLogList" Grid.Row="4"
+                 AutomationProperties.Name="{l:Tr 'Backup actions log'}"/>
+    </Grid>
+</Window>

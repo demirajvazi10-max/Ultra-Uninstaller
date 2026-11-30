@@ -52,7 +52,7 @@ public sealed class DiskSpaceAnalyzerService
             var name = Path.GetFileName(dir);
             progress?.Report(new ScanProgress(i, childDirs.Length, name));
 
-            var (size, approximate) = await Task.Run(() => GetDirectorySize(dir, cancellationToken), cancellationToken);
+            var (size, approximate) = await Task.Run(() => SafeFileOperations.GetDirectorySize(dir, cancellationToken), cancellationToken);
 
             results.Add(new FolderSizeEntry
             {
@@ -94,15 +94,6 @@ public sealed class DiskSpaceAnalyzerService
         return results.OrderByDescending(r => r.SizeBytes).ToList();
     }
 
-    /// <summary>
-    /// Deletes each given folder or file to the Recycle Bin (never a permanent delete)
-    /// so a multi-select mistake is always recoverable. Returns one outcome per path so
-    /// the caller can report exactly which of a multi-select batch succeeded or failed.
-    /// Uses the Shell's own SHFileOperation API directly (rather than the
-    /// Microsoft.VisualBasic helper) so this stays in Core without pulling in the
-    /// Windows Desktop framework, which would stop Core from being buildable
-    /// cross-platform.
-    /// </summary>
     /// <summary>Fixed marker name of the "loose files" row (translated only for display).</summary>
     public const string LooseFilesEntryName = "(files directly in this folder)";
 
@@ -153,91 +144,5 @@ public sealed class DiskSpaceAnalyzerService
         }
 
         return outcomes;
-    }
-
-    /// <summary>
-    /// Manually walks the folder tree (rather than Directory.EnumerateFiles with
-    /// SearchOption.AllDirectories) because that lazy enumeration throws and aborts
-    /// the *entire* scan the moment it hits a single protected subfolder anywhere in
-    /// the tree — a near-certainty on a real Windows drive (e.g. Windows Defender's
-    /// own folders). Walking directory-by-directory lets us skip just the one folder
-    /// we can't read, flag the total as approximate, and keep going.
-    /// </summary>
-    private static (long SizeBytes, bool Approximate) GetDirectorySize(string path, CancellationToken cancellationToken)
-    {
-        long total = 0;
-        var approximate = false;
-        var pending = new Stack<string>();
-        pending.Push(path);
-
-        while (pending.Count > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var current = pending.Pop();
-
-            string[] files;
-            try
-            {
-                files = Directory.GetFiles(current);
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SecurityException)
-            {
-                approximate = true; // Can't read this folder's files (permissions/locked) - skip it, don't abort the whole scan.
-                files = Array.Empty<string>();
-            }
-
-            foreach (var file in files)
-            {
-                try
-                {
-                    total += new FileInfo(file).Length;
-                }
-                catch
-                {
-                    approximate = true; // Locked or permission-denied file: keep going, flag the total as a lower bound.
-                }
-            }
-
-            string[] subDirs;
-            try
-            {
-                subDirs = Directory.GetDirectories(current);
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SecurityException)
-            {
-                approximate = true; // Can't even list this folder's subfolders - skip its subtree, keep going with the rest.
-                subDirs = Array.Empty<string>();
-            }
-
-            foreach (var subDir in subDirs)
-            {
-                // Never recurse into a symlink/junction: it can point back to an ancestor
-                // (an infinite loop) or to an entirely different drive/network location
-                // (wildly wrong, double-counted size). Skipping it means its own content
-                // isn't included here, matching how disk usage tools generally treat
-                // reparse points - the total becomes a safe lower bound, not a crash risk.
-                if (IsReparsePoint(subDir))
-                {
-                    approximate = true;
-                    continue;
-                }
-
-                pending.Push(subDir);
-            }
-        }
-
-        return (total, approximate);
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-        }
-        catch
-        {
-            return false; // Can't stat it - let the normal per-folder error handling deal with it instead.
-        }
     }
 }

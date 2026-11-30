@@ -21,6 +21,9 @@
             <Label Content="{l:Tr '_Folder to analyze:'}" Target="{Binding ElementName=PathBox}" DockPanel.Dock="Left" VerticalAlignment="Center"/>
             <Button x:Name="ScanButton" Content="{l:Tr '_Scan'}" DockPanel.Dock="Right" Click="ScanButton_Click"
                     AutomationProperties.Name="{l:Tr 'Scan this folder'}" Width="80"/>
+            <Button x:Name="BrowseButton" Content="{l:Tr '_Browse...'}" DockPanel.Dock="Right" Click="BrowseButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Browse for a folder'}" Width="95"/>
             <TextBox x:Name="PathBox" Margin="8,0" VerticalAlignment="Center"
                      AutomationProperties.Name="{l:Tr 'Folder path to analyze'}"
                      KeyDown="PathBox_KeyDown"/>
@@ -29,13 +32,11 @@
         <!-- Nav buttons -->
         <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,8">
             <Button x:Name="UpButton" Content="{l:Tr '_Up one level'}" Click="UpButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
                     AutomationProperties.Name="{l:Tr 'Go up one folder level'}"/>
         </StackPanel>
 
-        <!-- Results list: same ListView+GridView+ContextMenu pattern as the program list on the
-             main window, which is confirmed to read and navigate correctly with JAWS. Multi-select
-             via Ctrl+Click / Ctrl+Space, same as the program list; Enter or double-click on a single
-             selected row drills into that folder. -->
+        <!-- Results list -->
         <ListView x:Name="ResultsListView" Grid.Row="2"
                   AutomationProperties.Name="{l:Tr 'Folder sizes, largest first'}"
                   SelectionMode="Extended"
@@ -58,6 +59,8 @@
                 <ContextMenu>
                     <MenuItem Header="{l:Tr '_Open this folder'}" Click="ContextOpenFolder_Click"
                               AutomationProperties.Name="{l:Tr 'Open this folder (drill down)'}"/>
+                    <MenuItem Header="{l:Tr 'Open in File _Explorer'}" Click="ContextOpenInExplorer_Click"
+                              AutomationProperties.Name="{l:Tr 'Open folder in File Explorer'}"/>
                     <Separator/>
                     <MenuItem Header="{l:Tr '_Delete selected (to Recycle Bin)'}" Click="ContextDeleteSelected_Click"
                               AutomationProperties.Name="{l:Tr 'Delete selected folders to Recycle Bin'}"/>
@@ -72,6 +75,7 @@
             <Button x:Name="DeleteSelectedButton" Content="{l:Tr '_Delete selected (to Recycle Bin)'}" Click="DeleteSelectedButton_Click"
                     AutomationProperties.Name="{l:Tr 'Delete selected folders to Recycle Bin'}" IsEnabled="False"/>
             <Button x:Name="ForceDeleteSelectedButton" Content="{l:Tr 'F_orce delete selected (last resort)'}" Click="ForceDeleteSelectedButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
                     AutomationProperties.Name="{l:Tr 'Force delete selected folders, for folders that will not delete normally'}" IsEnabled="False"/>
         </StackPanel>
 
@@ -81,7 +85,7 @@
                    AutomationProperties.LiveSetting="Assertive"
                    Text="{l:Tr 'Enter a folder and press Scan. Select one or more rows (Ctrl+Click or Ctrl+Space) to delete them; press Enter on a row to open that folder.'}"/>
 
-        <!-- Step log for Force Delete's multi-layer attempts (normal delete, image mount cleanup, ownership reset, permanent delete, scheduled-on-restart) -->
+        <!-- Step log -->
         <ListBox x:Name="StepLogList" Grid.Row="5"
                  AutomationProperties.Name="{l:Tr 'Force delete step log'}"/>
     </Grid>

@@ -1,6 +1,4 @@
-using System.Diagnostics;
 using System.Runtime.Versioning;
-using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Localization;
 
 namespace UltraUninstaller.Core.Services;
@@ -21,11 +19,17 @@ public sealed class SilentUninstallRunner
     /// older NSIS ones) return non-zero on a clean uninstall, so the orchestrator
     /// re-checks the registry afterward rather than trusting the exit code alone.
     /// </summary>
-    public async Task<SilentRunOutcome> RunAsync(UninstallCommand command, TimeSpan timeout)
+    public async Task<SilentRunOutcome> RunAsync(
+        UninstallCommand command,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
     {
         // Output is read while the uninstaller runs (see ProcessRunner) - reading it only
         // after exit could deadlock a chatty uninstaller until the timeout killed it.
-        var result = await ProcessRunner.RunAsync(command.FileName, command.Arguments, timeout);
+        var result = await ProcessRunner.RunAsync(command.FileName, command.Arguments, timeout, cancellationToken);
+
+        if (result.Cancelled)
+            throw new OperationCanceledException(cancellationToken);
 
         if (result.TimedOut)
             return new SilentRunOutcome(false, null, L.F("Uninstaller did not finish within {0:0} seconds and was stopped.", timeout.TotalSeconds));

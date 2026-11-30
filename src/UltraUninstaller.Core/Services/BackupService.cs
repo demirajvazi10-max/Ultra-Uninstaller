@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.Runtime.Versioning;
 using UltraUninstaller.Core.Localization;
+using UltraUninstaller.Core.Models;
 
 namespace UltraUninstaller.Core.Services;
 
@@ -23,6 +23,8 @@ public sealed class BackupService
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "UltraUninstaller", "Backups");
     }
 
+    public string BackupRootFolder => _backupRootFolder;
+
     /// <summary>
     /// Exports a full registry key (e.g. an app's Uninstall entry, or a key about to be
     /// removed by the registry cleaner) to a .reg file that can be double-clicked to restore it.
@@ -34,8 +36,7 @@ public sealed class BackupService
         try
         {
             Directory.CreateDirectory(_backupRootFolder);
-            var fileName = $"{SanitizeForFileName(label)}_{DateTime.Now:yyyyMMdd_HHmmss}.reg";
-            var fullFilePath = Path.Combine(_backupRootFolder, fileName);
+            var fullFilePath = BuildUniqueBackupPath(label, ".reg");
 
             var result = await ProcessRunner.RunAsync("reg.exe", $"export \"{fullRegistryPath}\" \"{fullFilePath}\" /y", TimeSpan.FromMinutes(2));
 
@@ -63,7 +64,7 @@ public sealed class BackupService
             if (!Directory.Exists(folderPath))
                 return new BackupOutcome(true, null, L.T("Folder did not exist, nothing to back up."));
 
-            var size = await Task.Run(() => GetDirectorySize(folderPath));
+            var (size, _) = await Task.Run(() => SafeFileOperations.GetDirectorySize(folderPath));
             if (size > maxSizeBytes)
             {
                 return new BackupOutcome(false, null,
@@ -71,7 +72,7 @@ public sealed class BackupService
             }
 
             Directory.CreateDirectory(_backupRootFolder);
-            var destination = Path.Combine(_backupRootFolder, $"{SanitizeForFileName(label)}_{DateTime.Now:yyyyMMdd_HHmmss}");
+            var destination = BuildUniqueBackupPath(label, string.Empty);
 
             await Task.Run(() => CopyDirectory(folderPath, destination));
 
@@ -80,6 +81,112 @@ public sealed class BackupService
         catch (Exception ex)
         {
             return new BackupOutcome(false, null, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Lists all saved .reg and folder backups in the backup directory, newest first.
+    /// </summary>
+    public IReadOnlyList<BackupEntry> ListBackups()
+    {
+        if (!Directory.Exists(_backupRootFolder))
+            return Array.Empty<BackupEntry>();
+
+        var entries = new List<BackupEntry>();
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(_backupRootFolder, "*.reg"))
+            {
+                try
+                {
+                    var fi = new FileInfo(file);
+                    entries.Add(new BackupEntry
+                    {
+                        Kind = BackupKind.RegistryFile,
+                        Name = fi.Name,
+                        FullPath = fi.FullName,
+                        CreatedAt = fi.CreationTime,
+                        SizeBytes = fi.Length,
+                    });
+                }
+                catch { /* Skip inaccessible file */ }
+            }
+
+            foreach (var dir in Directory.EnumerateDirectories(_backupRootFolder))
+            {
+                try
+                {
+                    var di = new DirectoryInfo(dir);
+                    var (size, _) = SafeFileOperations.GetDirectorySize(dir);
+                    entries.Add(new BackupEntry
+                    {
+                        Kind = BackupKind.Folder,
+                        Name = di.Name,
+                        FullPath = di.FullName,
+                        CreatedAt = di.CreationTime,
+                        SizeBytes = size,
+                    });
+                }
+                catch { /* Skip inaccessible folder */ }
+            }
+        }
+        catch
+        {
+            return entries;
+        }
+
+        return entries.OrderByDescending(e => e.CreatedAt).ToList();
+    }
+
+    /// <summary>
+    /// Merges a saved .reg backup file back into the Windows registry via reg.exe import.
+    /// </summary>
+    public async Task<BackupOutcome> RestoreRegistryBackupAsync(string regFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(regFilePath) || !File.Exists(regFilePath))
+            return new BackupOutcome(false, null, L.T("Backup file no longer exists."));
+
+        var result = await ProcessRunner.RunAsync("reg.exe", $"import \"{regFilePath}\"", TimeSpan.FromMinutes(1));
+        if (result.ExitCode != 0)
+            return new BackupOutcome(false, regFilePath, result.CombinedOutput ?? L.T("reg.exe import failed."));
+
+        return new BackupOutcome(true, regFilePath, null);
+    }
+
+    /// <summary>
+    /// Deletes a single backup file or folder from the UltraUninstaller backup directory.
+    /// </summary>
+    public bool DeleteBackup(string backupPath, out string? error)
+    {
+        error = null;
+        try
+        {
+            if (!PathSafety.IsSameOrInside(backupPath, _backupRootFolder))
+            {
+                error = L.T("Refusing to delete an item outside the backup folder.");
+                return false;
+            }
+
+            if (File.Exists(backupPath))
+            {
+                File.SetAttributes(backupPath, FileAttributes.Normal);
+                File.Delete(backupPath);
+                return true;
+            }
+
+            if (Directory.Exists(backupPath))
+            {
+                SafeFileOperations.DeleteDirectorySafely(backupPath);
+                return true;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
         }
     }
 
@@ -120,36 +227,24 @@ public sealed class BackupService
         }
     }
 
-    private static long GetDirectorySize(string path)
+    private string BuildUniqueBackupPath(string label, string extension)
     {
-        // Walk folder by folder, skipping junctions/symlinks: following them can loop
-        // forever or wander into a different part of the disk.
-        long total = 0;
-        var pending = new Stack<string>();
-        pending.Push(path);
-        while (pending.Count > 0)
-        {
-            var current = pending.Pop();
-            try
-            {
-                foreach (var file in Directory.EnumerateFiles(current))
-                {
-                    try { total += new FileInfo(file).Length; }
-                    catch { /* Skip files we can't stat (locked, permissions). */ }
-                }
+        var safeLabel = SanitizeForFileName(label);
+        if (safeLabel.Length > 80)
+            safeLabel = safeLabel[..80];
 
-                foreach (var dir in Directory.EnumerateDirectories(current))
-                {
-                    if (!IsReparsePoint(dir))
-                        pending.Push(dir);
-                }
-            }
-            catch
-            {
-                // Unreadable folder - skip it rather than fail the whole backup.
-            }
+        var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+        var baseName = $"{safeLabel}_{stamp}";
+        var candidate = Path.Combine(_backupRootFolder, baseName + extension);
+
+        var counter = 1;
+        while (File.Exists(candidate) || Directory.Exists(candidate))
+        {
+            candidate = Path.Combine(_backupRootFolder, $"{baseName}_{counter}{extension}");
+            counter++;
         }
-        return total;
+
+        return candidate;
     }
 
     private static void CopyDirectory(string sourceDir, string destinationDir)
@@ -163,18 +258,12 @@ public sealed class BackupService
         }
         foreach (var subDir in Directory.EnumerateDirectories(sourceDir))
         {
-            if (IsReparsePoint(subDir))
-                continue; // Don't follow junctions/symlinks - see GetDirectorySize.
+            if (SafeFileOperations.IsReparsePoint(subDir))
+                continue; // Don't follow junctions/symlinks.
 
             try { CopyDirectory(subDir, Path.Combine(destinationDir, Path.GetFileName(subDir))); }
             catch { /* Best-effort: an unreadable subfolder shouldn't abort the whole backup. */ }
         }
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
-        catch { return true; }
     }
 
     private static string SanitizeForFileName(string input)

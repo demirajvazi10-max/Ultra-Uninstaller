@@ -6,7 +6,7 @@ namespace UltraUninstaller.Core.Services;
 /// <summary>
 /// Parsed, ready-to-run command line for an uninstall attempt.
 /// </summary>
-public sealed record UninstallCommand(string FileName, string Arguments, InstallerKind Kind);
+public sealed record UninstallCommand(string FileName, string Arguments, InstallerKind Kind, bool UsedInferredSwitch = false);
 
 /// <summary>
 /// Guesses which installer technology produced a given UninstallString, and knows
@@ -16,18 +16,26 @@ public sealed record UninstallCommand(string FileName, string Arguments, Install
 /// </summary>
 public static class InstallerTypeDetector
 {
+    private static readonly string[] ExecutableExtensions = { ".exe", ".msi", ".bat", ".cmd", ".com" };
+
     public static InstallerKind Detect(InstalledApp app)
     {
+        if (app.DetectedInstallerKind == InstallerKind.Msix)
+            return InstallerKind.Msix;
+
         if (app.LooksLikeMsi)
             return InstallerKind.Msi;
 
         var raw = (app.UninstallString ?? app.QuietUninstallString ?? string.Empty).ToLowerInvariant();
 
+        if (raw.Contains("remove-appxpackage"))
+            return InstallerKind.Msix;
+
         if (raw.Contains("msiexec"))
             return InstallerKind.Msi;
 
-        if (raw.Contains("unins000.exe") || raw.Contains("unins") && raw.Contains(".exe"))
-            return InstallerKind.InnoSetup; // Inno Setup always names its uninstaller uninsXXX.exe
+        if (Regex.IsMatch(raw, @"\bunins\d+\.exe\b"))
+            return InstallerKind.InnoSetup; // Inno Setup always names its uninstaller uninsXXX.exe (e.g. unins000.exe)
 
         if (raw.Contains("update.exe") && raw.Contains("--uninstall"))
             return InstallerKind.Squirrel; // Electron/Squirrel apps (common for Chromium-based creator tools)
@@ -52,11 +60,24 @@ public static class InstallerTypeDetector
             ? Detect(app)
             : app.DetectedInstallerKind;
 
+        if (kind == InstallerKind.Msix)
+        {
+            var pkgFullName = app.RegistryKeyName;
+            if (string.IsNullOrWhiteSpace(pkgFullName))
+                return null;
+
+            return new UninstallCommand(
+                "powershell.exe",
+                $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Remove-AppxPackage -Package '{pkgFullName.Replace("'", "''")}'\"",
+                InstallerKind.Msix,
+                UsedInferredSwitch: false);
+        }
+
         // Layer 1: the app told us how to be quiet. Trust it as-is.
         if (!string.IsNullOrWhiteSpace(app.QuietUninstallString))
         {
             var (file, args) = SplitCommandLine(app.QuietUninstallString!);
-            return new UninstallCommand(file, args, kind);
+            return new UninstallCommand(file, args, kind, UsedInferredSwitch: false);
         }
 
         if (string.IsNullOrWhiteSpace(app.UninstallString))
@@ -70,13 +91,19 @@ public static class InstallerTypeDetector
             // (it only shows the maintenance dialog interactively). Run quietly as-is it would
             // silently REPAIR the product instead of removing it, so switch it to /X.
             InstallerKind.Msi => BuildMsiQuietCommand(app)
-                ?? new UninstallCommand(baseFile, AppendIfMissing(Regex.Replace(baseArgs, @"(?i)(^|\s)/I(?=\s*\{)", "$1/X"), "/quiet /norestart"), kind),
-            InstallerKind.InnoSetup => new UninstallCommand(baseFile, AppendIfMissing(baseArgs, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"), kind),
-            InstallerKind.NsisSetup => new UninstallCommand(baseFile, AppendIfMissing(baseArgs, "/S"), kind),
-            InstallerKind.Squirrel => new UninstallCommand(baseFile, AppendIfMissing(baseArgs, "--silent"), kind),
-            InstallerKind.InstallShield => new UninstallCommand(baseFile, AppendIfMissing(baseArgs, "/s /v/qn"), kind),
-            _ => new UninstallCommand(baseFile, baseArgs, kind), // Unknown: try it verbatim, no switch guessing.
+                ?? BuildWithSwitch(baseFile, Regex.Replace(baseArgs, @"(?i)(^|\s)/I(?=\s*\{)", "$1/X"), "/quiet /norestart", kind),
+            InstallerKind.InnoSetup => BuildWithSwitch(baseFile, baseArgs, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", kind),
+            InstallerKind.NsisSetup => BuildWithSwitch(baseFile, baseArgs, "/S", kind),
+            InstallerKind.Squirrel => BuildWithSwitch(baseFile, baseArgs, "--silent", kind),
+            InstallerKind.InstallShield => BuildWithSwitch(baseFile, baseArgs, "/s /v/qn", kind),
+            _ => new UninstallCommand(baseFile, baseArgs, kind, UsedInferredSwitch: false), // Unknown: try it verbatim, no switch guessing.
         };
+    }
+
+    private static UninstallCommand BuildWithSwitch(string file, string existingArgs, string switchToAdd, InstallerKind kind)
+    {
+        var updatedArgs = AppendIfMissing(existingArgs, switchToAdd, out var added);
+        return new UninstallCommand(file, updatedArgs, kind, UsedInferredSwitch: added);
     }
 
     private static UninstallCommand? BuildMsiQuietCommand(InstalledApp app)
@@ -85,14 +112,18 @@ public static class InstallerTypeDetector
             return null;
 
         // Registry key name for MSI entries is the ProductCode itself, e.g. {A1B2C3D4-...}
-        return new UninstallCommand("msiexec.exe", $"/x {app.RegistryKeyName} /quiet /norestart", InstallerKind.Msi);
+        return new UninstallCommand("msiexec.exe", $"/x {app.RegistryKeyName} /quiet /norestart", InstallerKind.Msi, UsedInferredSwitch: false);
     }
 
-    private static string AppendIfMissing(string existingArgs, string switchToAdd)
+    private static string AppendIfMissing(string existingArgs, string switchToAdd, out bool wasAdded)
     {
         if (existingArgs.Contains(switchToAdd.Split(' ')[0], StringComparison.OrdinalIgnoreCase))
+        {
+            wasAdded = false;
             return existingArgs; // Already has some form of a silent switch, don't double up.
+        }
 
+        wasAdded = true;
         return string.IsNullOrWhiteSpace(existingArgs) ? switchToAdd : $"{existingArgs} {switchToAdd}";
     }
 
@@ -101,13 +132,12 @@ public static class InstallerTypeDetector
     /// executable path and its argument string, handling the quoted-path case that's
     /// almost always present when the install path contains spaces.
     ///
-    /// For an UNQUOTED path that itself contains spaces (a common but poorly-formed
-    /// UninstallString - many installers never quote it even when the install path has
-    /// spaces, e.g. under "Program Files"), naively splitting at the first space would
-    /// truncate the real path and make a perfectly-installed program look like its
-    /// uninstaller is missing. Instead this tries progressively longer space-joined
-    /// prefixes against the real filesystem and takes the longest one that actually
-    /// exists, which is the standard robust way to resolve this genuinely ambiguous case.
+    /// For an UNQUOTED path that itself contains spaces, tries progressively longer
+    /// space-joined prefixes against the real filesystem and takes the longest one that
+    /// actually exists. When the file is missing on disk (e.g. an orphaned registry entry),
+    /// looks for an executable extension boundary (.exe, .msi, .bat, .cmd, .com) before
+    /// falling back to a first-space split, so "C:\Program Files\Old\uninst.exe /S"
+    /// doesn't truncate to "C:\Program".
     /// </summary>
     internal static (string FileName, string Arguments) SplitCommandLine(string commandLine)
     {
@@ -135,10 +165,19 @@ public static class InstallerTypeDetector
             }
         }
 
-        // Nothing resolved against the real filesystem - fall back to the naive
-        // first-space split so callers still get something, even though for a path
-        // like this it may be wrong. This only happens when the file genuinely can't
-        // be found under any prefix, which is a much rarer case than before.
+        // File wasn't found on disk (common for orphaned entries). If a token ends with
+        // a known executable extension (e.g. "...\uninst.exe /S"), split right after it
+        // instead of truncating at "C:\Program".
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            if (ExecutableExtensions.Any(ext => tokens[i].EndsWith(ext, StringComparison.OrdinalIgnoreCase)))
+            {
+                var candidate = string.Join(' ', tokens.Take(i + 1));
+                var rest = string.Join(' ', tokens.Skip(i + 1)).Trim();
+                return (candidate, rest);
+            }
+        }
+
         var firstSpace = commandLine.IndexOf(' ');
         return (commandLine[..firstSpace], commandLine[(firstSpace + 1)..].Trim());
     }

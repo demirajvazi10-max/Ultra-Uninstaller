@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using UltraUninstaller.Core.Localization;
@@ -13,33 +15,100 @@ public partial class MainWindow : Window
 {
     private readonly InstalledAppScanner _scanner = new();
     private readonly ForceUninstallOrchestrator _orchestrator = new();
+    private readonly ForceRemovalService _forceRemoval = new();
     private readonly ShellIntegrationService _shellIntegration = new();
+
+    private List<InstalledAppListItem> _allApps = new();
+    private CancellationTokenSource? _uninstallCts;
+    private GridViewColumnHeader? _lastSortHeader;
+    private ListSortDirection _lastSortDirection = ListSortDirection.Ascending;
 
     public MainWindow()
     {
         InitializeComponent();
-        LoadAllApps();
         SyncShellIntegrationMenuState();
         SyncLanguageMenuState();
 
         // Right-click on an unselected row should select just that row (like Explorer),
         // so the context menu always acts on the item under the mouse pointer.
         AppListView.PreviewMouseRightButtonDown += AppListView_PreviewMouseRightButtonDown;
+        Loaded += async (_, _) => await LoadAllAppsAsync();
     }
 
-    private void RefreshButton_Click(object sender, RoutedEventArgs e) => LoadAllApps();
+    private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await LoadAllAppsAsync();
 
-    private void SearchButton_Click(object sender, RoutedEventArgs e) => RunSearch();
+    private async void IncludeStoreAppsCheckBox_Click(object sender, RoutedEventArgs e) => await LoadAllAppsAsync();
+
+    private void ClearSearchButton_Click(object sender, RoutedEventArgs e)
+    {
+        SearchBox.Text = string.Empty;
+        SearchBox.Focus();
+    }
+
+    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
 
     private void SearchBox_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter)
-            RunSearch();
+        if (e.Key == Key.Escape && !string.IsNullOrEmpty(SearchBox.Text))
+        {
+            SearchBox.Text = string.Empty;
+            e.Handled = true;
+        }
     }
 
     private void AppListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        UninstallButton.IsEnabled = AppListView.SelectedItems.Count > 0;
+        UninstallButton.IsEnabled = _uninstallCts is null && AppListView.SelectedItems.Count > 0;
+    }
+
+    private void AppListView_ColumnHeaderClick(object sender, RoutedEventArgs e)
+    {
+        if (e.OriginalSource is not GridViewColumnHeader header || header.Column is null)
+            return;
+
+        if (header.Column.DisplayMemberBinding is not Binding binding || binding.Path is null)
+            return;
+
+        var property = binding.Path.Path;
+        var direction = header == _lastSortHeader && _lastSortDirection == ListSortDirection.Ascending
+            ? ListSortDirection.Descending
+            : ListSortDirection.Ascending;
+
+        _lastSortHeader = header;
+        _lastSortDirection = direction;
+
+        var sorted = SortItems(GetFilteredApps(), property, direction);
+        AppListView.ItemsSource = sorted;
+    }
+
+    private static List<InstalledAppListItem> SortItems(
+        IEnumerable<InstalledAppListItem> items,
+        string property,
+        ListSortDirection direction)
+    {
+        IOrderedEnumerable<InstalledAppListItem> ordered = property switch
+        {
+            nameof(InstalledAppListItem.EstimatedSizeDisplay) => direction == ListSortDirection.Ascending
+                ? items.OrderBy(i => i.App.EstimatedSizeKb ?? -1)
+                : items.OrderByDescending(i => i.App.EstimatedSizeKb ?? -1),
+            nameof(InstalledAppListItem.DisplayVersion) => direction == ListSortDirection.Ascending
+                ? items.OrderBy(i => i.DisplayVersion ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                : items.OrderByDescending(i => i.DisplayVersion ?? string.Empty, StringComparer.OrdinalIgnoreCase),
+            nameof(InstalledAppListItem.Publisher) => direction == ListSortDirection.Ascending
+                ? items.OrderBy(i => i.Publisher ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                : items.OrderByDescending(i => i.Publisher ?? string.Empty, StringComparer.OrdinalIgnoreCase),
+            nameof(InstalledAppListItem.InstallerTypeDisplay) => direction == ListSortDirection.Ascending
+                ? items.OrderBy(i => i.InstallerTypeDisplay, StringComparer.OrdinalIgnoreCase)
+                : items.OrderByDescending(i => i.InstallerTypeDisplay, StringComparer.OrdinalIgnoreCase),
+            nameof(InstalledAppListItem.InstallLocation) => direction == ListSortDirection.Ascending
+                ? items.OrderBy(i => i.InstallLocation ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                : items.OrderByDescending(i => i.InstallLocation ?? string.Empty, StringComparer.OrdinalIgnoreCase),
+            _ => direction == ListSortDirection.Ascending
+                ? items.OrderBy(i => i.DisplayName, StringComparer.OrdinalIgnoreCase)
+                : items.OrderByDescending(i => i.DisplayName, StringComparer.OrdinalIgnoreCase),
+        };
+
+        return ordered.ToList();
     }
 
     private void AppListView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
@@ -55,27 +124,51 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RunSearch()
+    private List<InstalledAppListItem> GetFilteredApps()
     {
         var query = SearchBox.Text?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(query))
+            return _allApps;
 
-        SetStatus(string.IsNullOrEmpty(query) ? L.T("Loading all installed programs.") : L.F("Searching for {0}.", query));
-
-        var results = string.IsNullOrEmpty(query)
-            ? _scanner.ScanInstalledApps()
-            : _scanner.FindByName(query);
-
-        AppListView.ItemsSource = results.Select(a => new InstalledAppListItem(a)).ToList();
-
-        SetStatus(L.N(results.Count, "Found {0} program.", "Found {0} programs."));
+        return _allApps
+            .Where(a => a.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                        || (a.Publisher?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false))
+            .ToList();
     }
 
-    private void LoadAllApps()
+    private void ApplyFilter()
     {
-        SetStatus(L.T("Loading installed programs."));
-        var results = _scanner.ScanInstalledApps();
-        AppListView.ItemsSource = results.Select(a => new InstalledAppListItem(a)).ToList();
-        SetStatus(L.N(results.Count, "{0} installed program loaded.", "{0} installed programs loaded."));
+        var filtered = GetFilteredApps();
+        AppListView.ItemsSource = filtered;
+
+        var query = SearchBox.Text?.Trim() ?? string.Empty;
+        SetStatus(string.IsNullOrEmpty(query)
+            ? L.N(filtered.Count, "{0} installed program loaded.", "{0} installed programs loaded.")
+            : L.N(filtered.Count, "Found {0} program.", "Found {0} programs."));
+    }
+
+    private async Task LoadAllAppsAsync()
+    {
+        RefreshButton.IsEnabled = false;
+        IncludeStoreAppsCheckBox.IsEnabled = false;
+        SetStatus(L.T("Loading installed programs..."));
+
+        try
+        {
+            var includeStore = IncludeStoreAppsCheckBox.IsChecked == true;
+            var results = await _scanner.ScanAllAsync(includeStore);
+            _allApps = results.Select(a => new InstalledAppListItem(a)).ToList();
+            ApplyFilter();
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.F("Could not load installed programs: {0}", ex.Message));
+        }
+        finally
+        {
+            RefreshButton.IsEnabled = true;
+            IncludeStoreAppsCheckBox.IsEnabled = true;
+        }
     }
 
     private List<InstalledAppListItem> GetSelectedApps() =>
@@ -88,6 +181,26 @@ public partial class MainWindow : Window
             return;
 
         await UninstallItemsAsync(selected, forceAllowed: AllowForceRemovalCheckBox.IsChecked == true);
+    }
+
+    private void CancelUninstallButton_Click(object sender, RoutedEventArgs e)
+    {
+        _uninstallCts?.Cancel();
+        CancelUninstallButton.IsEnabled = false;
+        SetStatus(L.T("Cancelling uninstall..."));
+    }
+
+    private void CopyLogButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (StepLogList.Items.Count == 0)
+        {
+            SetStatus(L.T("The step log is empty."));
+            return;
+        }
+
+        var lines = StepLogList.Items.Cast<object>().Select(i => i.ToString() ?? string.Empty);
+        Clipboard.SetText(string.Join(Environment.NewLine, lines));
+        SetStatus(L.T("Copied step log to the clipboard."));
     }
 
     // --- Context menu handlers ---------------------------------------------------
@@ -113,9 +226,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Force uninstall still tries the silent method first (Layer 1/2) - "force" here
-        // means Layer 3 (manual removal) is allowed to run if that fails, regardless of
-        // the checkbox state, not that it skips straight to deleting things.
         await UninstallItemsAsync(selected, forceAllowed: true);
     }
 
@@ -185,6 +295,7 @@ public partial class MainWindow : Window
             L.F("Name: {0}", app.DisplayName),
             L.F("Version: {0}", app.DisplayVersion ?? unknown),
             L.F("Publisher: {0}", app.Publisher ?? unknown),
+            L.F("Installer: {0}", selected[0].InstallerTypeDisplay),
             L.F("Install location: {0}", app.InstallLocation ?? unknown),
             L.F("Estimated size: {0}", app.EstimatedSizeKb is long kb ? string.Format(L.Culture, "{0:0.#} MB", kb / 1024.0) : unknown),
             L.F("Install date: {0}", app.InstallDate ?? unknown),
@@ -198,47 +309,25 @@ public partial class MainWindow : Window
 
     // --- File menu handlers ---------------------------------------------------------
 
-    private void AboutMenuItem_Click(object sender, RoutedEventArgs e)
-    {
-        new AboutWindow { Owner = this }.ShowDialog();
-    }
+    private void AboutMenuItem_Click(object sender, RoutedEventArgs e) => new AboutWindow { Owner = this }.ShowDialog();
 
-    private void ExitMenuItem_Click(object sender, RoutedEventArgs e)
-    {
-        Application.Current.Shutdown();
-    }
+    private void ExitMenuItem_Click(object sender, RoutedEventArgs e) => Application.Current.Shutdown();
 
     // --- Tools menu handlers -------------------------------------------------------
 
-    private void SystemHealthMenuItem_Click(object sender, RoutedEventArgs e)
-    {
-        var window = new HealthDashboardWindow { Owner = this };
-        window.Show();
-    }
+    private void SystemHealthMenuItem_Click(object sender, RoutedEventArgs e) => new HealthDashboardWindow { Owner = this }.Show();
 
-    private void DiskSpaceAnalyzerMenuItem_Click(object sender, RoutedEventArgs e)
-    {
-        var window = new DiskAnalyzerWindow { Owner = this };
-        window.Show();
-    }
+    private void DiskSpaceAnalyzerMenuItem_Click(object sender, RoutedEventArgs e) => new DiskAnalyzerWindow { Owner = this }.Show();
 
-    private void RegistryCleanerMenuItem_Click(object sender, RoutedEventArgs e)
-    {
-        var window = new RegistryCleanerWindow { Owner = this };
-        window.Show();
-    }
+    private void RegistryCleanerMenuItem_Click(object sender, RoutedEventArgs e) => new RegistryCleanerWindow { Owner = this }.Show();
 
-    private void StartupManagerMenuItem_Click(object sender, RoutedEventArgs e)
-    {
-        var window = new StartupManagerWindow { Owner = this };
-        window.Show();
-    }
+    private void RegistryBrowserMenuItem_Click(object sender, RoutedEventArgs e) => new RegistryBrowserWindow { Owner = this }.Show();
 
-    private void JunkCleanerMenuItem_Click(object sender, RoutedEventArgs e)
-    {
-        var window = new JunkCleanerWindow { Owner = this };
-        window.Show();
-    }
+    private void StartupManagerMenuItem_Click(object sender, RoutedEventArgs e) => new StartupManagerWindow { Owner = this }.Show();
+
+    private void JunkCleanerMenuItem_Click(object sender, RoutedEventArgs e) => new JunkCleanerWindow { Owner = this }.Show();
+
+    private void BackupManagerMenuItem_Click(object sender, RoutedEventArgs e) => new BackupManagerWindow { Owner = this }.Show();
 
     private void ShellIntegrationMenuItem_Click(object sender, RoutedEventArgs e)
     {
@@ -278,7 +367,7 @@ public partial class MainWindow : Window
         }
         catch
         {
-            // Non-fatal — leave the menu item in its last known state if this check fails.
+            // Non-fatal
         }
     }
 
@@ -298,46 +387,109 @@ public partial class MainWindow : Window
             return;
         }
 
+        _uninstallCts = new CancellationTokenSource();
         UninstallButton.IsEnabled = false;
-        SearchButton.IsEnabled = false;
+        CancelUninstallButton.IsEnabled = true;
         RefreshButton.IsEnabled = false;
+        IncludeStoreAppsCheckBox.IsEnabled = false;
         StepLogList.Items.Clear();
 
         var options = new ForceUninstallOptions { AllowForceRemoval = forceAllowed };
+        var scanLeftovers = ScanLeftoversCheckBox.IsChecked == true;
         var summaries = new List<string>();
 
-        foreach (var item in selected)
+        try
         {
-            SetStatus(L.F("Starting uninstall of {0}.", item.DisplayName));
-
-            var result = await _orchestrator.UninstallAsync(item.App, options, step =>
+            foreach (var item in selected)
             {
-                // Steps arrive on a background thread; marshal back to the UI thread
-                // both to update the log and to fire the live-region announcement.
-                Dispatcher.Invoke(() =>
-                {
-                    var line = string.IsNullOrEmpty(step.Detail) ? step.Description : $"{step.Description} ({step.Detail})";
-                    StepLogList.Items.Add(line);
-                    SetStatus(step.Description);
-                });
-            });
+                if (_uninstallCts.IsCancellationRequested)
+                    break;
 
-            var summary = result.Success
-                ? L.F("{0} was uninstalled successfully using {1}.", item.DisplayName, DescribeLayer(result.LayerUsed))
-                : L.F("{0} could not be fully uninstalled. {1}", item.DisplayName, result.FailureReason);
-            summaries.Add(summary);
-            StepLogList.Items.Add(summary);
-            SetStatus(summary);
+                SetStatus(L.F("Starting uninstall of {0}.", item.DisplayName));
+
+                UninstallResult result;
+                try
+                {
+                    result = await _orchestrator.UninstallAsync(item.App, options, step =>
+                    {
+                        Dispatcher.Invoke(() =>
+                        {
+                            var line = string.IsNullOrEmpty(step.Detail) ? step.Description : $"{step.Description} ({step.Detail})";
+                            AddLogLine(line);
+                            SetStatus(step.Description);
+                        });
+                    }, _uninstallCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    var cancelledMsg = L.F("{0}: uninstall cancelled.", item.DisplayName);
+                    summaries.Add(cancelledMsg);
+                    AddLogLine(cancelledMsg);
+                    break;
+                }
+
+                var summary = result.Success
+                    ? L.F("{0} was uninstalled successfully using {1}.", item.DisplayName, DescribeLayer(result.LayerUsed))
+                    : L.F("{0} could not be fully uninstalled. {1}", item.DisplayName, result.FailureReason);
+                summaries.Add(summary);
+                AddLogLine(summary);
+                SetStatus(summary);
+
+                if (result.Success && scanLeftovers && result.LayerUsed != UninstallLayer.ForceRemoval)
+                {
+                    await OfferLeftoverCleanupAsync(item.App);
+                }
+            }
+        }
+        finally
+        {
+            _uninstallCts.Dispose();
+            _uninstallCts = null;
+            CancelUninstallButton.IsEnabled = false;
+            RefreshButton.IsEnabled = true;
+            IncludeStoreAppsCheckBox.IsEnabled = true;
         }
 
-        SearchButton.IsEnabled = true;
-        RefreshButton.IsEnabled = true;
+        await LoadAllAppsAsync();
 
-        LoadAllApps();
+        // Announce the outcome LAST so reloading the list does not overwrite the result.
+        if (summaries.Count > 0)
+            SetStatus(string.Join(" ", summaries));
+    }
 
-        // Announce the outcome LAST: reloading the list sets its own "N programs loaded"
-        // status, which used to replace the result before a screen reader could say it.
-        SetStatus(string.Join(" ", summaries));
+    private async Task OfferLeftoverCleanupAsync(InstalledApp app)
+    {
+        if (app.DetectedInstallerKind == InstallerKind.Msix)
+            return; // Windows manages WindowsApps packages directly.
+
+        SetStatus(L.F("Scanning for leftover files from {0}...", app.DisplayName));
+        var leftovers = await Task.Run(() => _forceRemoval.FindLeftovers(app));
+        if (leftovers.Count == 0)
+            return;
+
+        var dialog = new LeftoversWindow(app.DisplayName, leftovers) { Owner = this };
+        if (dialog.ShowDialog() != true || dialog.SelectedLeftovers.Count == 0)
+        {
+            AddLogLine(L.F("{0}: leftover cleanup skipped.", app.DisplayName));
+            return;
+        }
+
+        var outcomes = await Task.Run(() => _forceRemoval.RemoveLeftovers(dialog.SelectedLeftovers));
+        var removed = outcomes.Count(o => o.Success);
+        var failed = outcomes.Count(o => !o.Success);
+
+        var msg = failed == 0
+            ? L.F("Removed {0}.", L.N(removed, "{0} leftover item", "{0} leftover items"))
+            : L.F("Removed {0}, {1} failed.", L.N(removed, "{0} leftover item", "{0} leftover items"), failed);
+
+        AddLogLine($"{app.DisplayName}: {msg}");
+        SetStatus(msg);
+    }
+
+    private void AddLogLine(string line)
+    {
+        StepLogList.Items.Add(line);
+        StepLogList.ScrollIntoView(line);
     }
 
     private static string DescribeLayer(UninstallLayer layer) => layer switch
@@ -363,7 +515,6 @@ public partial class MainWindow : Window
 
     private void ChangeLanguage(AppLanguage language)
     {
-        // Checkable menu items toggle themselves on click; put the real state back first.
         SyncLanguageMenuState();
 
         if (language == L.Current)
@@ -379,9 +530,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Asked in the NEW language - the one the user just picked and can presumably read.
-        // Every label is built once when a window opens, so a restart is the honest way
-        // to switch everything at once.
         var previous = L.Current;
         L.SetLanguage(language);
         var question = L.T("The language will change the next time UltraUninstaller starts. Restart now?");
@@ -407,8 +555,5 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SetStatus(string message)
-    {
-        LiveAnnouncer.Announce(StatusText, message);
-    }
+    private void SetStatus(string message) => LiveAnnouncer.Announce(StatusText, message);
 }

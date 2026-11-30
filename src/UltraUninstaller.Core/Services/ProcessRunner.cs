@@ -3,7 +3,7 @@ using UltraUninstaller.Core.Localization;
 
 namespace UltraUninstaller.Core.Services;
 
-public sealed record ProcessRunResult(int ExitCode, string StandardOutput, string StandardError, bool TimedOut)
+public sealed record ProcessRunResult(int ExitCode, string StandardOutput, string StandardError, bool TimedOut, bool Cancelled = false)
 {
     /// <summary>Stdout and stderr together, trimmed - handy for showing an error to the user.</summary>
     public string? CombinedOutput
@@ -27,7 +27,11 @@ public sealed record ProcessRunResult(int ExitCode, string StandardOutput, strin
 /// </summary>
 public static class ProcessRunner
 {
-    public static async Task<ProcessRunResult> RunAsync(string fileName, string arguments, TimeSpan timeout)
+    public static async Task<ProcessRunResult> RunAsync(
+        string fileName,
+        string arguments,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
     {
         var psi = new ProcessStartInfo
         {
@@ -55,17 +59,22 @@ public static class ProcessRunner
 
         using (process)
         {
-            var stdoutTask = process.StandardOutput.ReadToEndAsync();
-            var stderrTask = process.StandardError.ReadToEndAsync();
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
 
-            using var cts = new CancellationTokenSource(timeout);
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
             try
             {
-                await process.WaitForExitAsync(cts.Token);
+                await process.WaitForExitAsync(linkedCts.Token);
             }
             catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+
+                if (cancellationToken.IsCancellationRequested)
+                    return new ProcessRunResult(-1, string.Empty, L.T("Cancelled by user."), TimedOut: false, Cancelled: true);
+
                 return new ProcessRunResult(-1, string.Empty,
                     L.F("{0} did not finish within {1:0} seconds and was stopped.", fileName, timeout.TotalSeconds), TimedOut: true);
             }

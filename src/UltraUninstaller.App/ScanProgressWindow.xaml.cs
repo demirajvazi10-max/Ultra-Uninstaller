@@ -8,10 +8,8 @@ namespace UltraUninstaller.App;
 /// <summary>
 /// Modal "Scanning..." dialog: a determinate progress bar, a live-announced status
 /// line, and a Cancel button/Escape key. Deliberately does NOT close itself when
-/// Cancel is pressed — it only requests cancellation and waits. The caller (whoever
-/// started the scan) is responsible for closing this window once the underlying
-/// scan Task has actually finished, whether that's because it completed, was
-/// cancelled, or failed — so the dialog never disappears out of sync with reality.
+/// Cancel is pressed — it only requests cancellation and waits until the underlying
+/// scan Task finishes, so the dialog never disappears out of sync with reality.
 /// </summary>
 public partial class ScanProgressWindow : Window
 {
@@ -23,6 +21,57 @@ public partial class ScanProgressWindow : Window
     public ScanProgressWindow()
     {
         InitializeComponent();
+    }
+
+    /// <summary>
+    /// Runs an asynchronous task with indeterminate text progress while showing this modal
+    /// dialog on <paramref name="owner"/>, closing it reliably when the task finishes.
+    /// </summary>
+    public static Task<T> RunWithTextProgressAsync<T>(
+        Window owner,
+        string initialMessage,
+        Func<IProgress<string>, CancellationToken, Task<T>> work)
+    {
+        var progressWindow = new ScanProgressWindow { Owner = owner };
+        progressWindow.ReportProgressText(initialMessage);
+        var progress = new Progress<string>(progressWindow.ReportProgressText);
+        return RunModalAsync(progressWindow, () => work(progress, progressWindow.Cts.Token));
+    }
+
+    /// <summary>
+    /// Runs an asynchronous task with determinate folder-count progress while showing this modal
+    /// dialog on <paramref name="owner"/>, closing it reliably when the task finishes.
+    /// </summary>
+    public static Task<T> RunWithScanProgressAsync<T>(
+        Window owner,
+        Func<IProgress<ScanProgress>, CancellationToken, Task<T>> work)
+    {
+        var progressWindow = new ScanProgressWindow { Owner = owner };
+        var progress = new Progress<ScanProgress>(progressWindow.ReportProgress);
+        return RunModalAsync(progressWindow, () => work(progress, progressWindow.Cts.Token));
+    }
+
+    private static async Task<T> RunModalAsync<T>(ScanProgressWindow progressWindow, Func<Task<T>> startTask)
+    {
+        var task = startTask();
+        var dialogWasShown = false;
+
+        _ = task.ContinueWith(_ =>
+        {
+            if (dialogWasShown)
+            {
+                try { progressWindow.Close(); }
+                catch { /* Already closing/closed. */ }
+            }
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+
+        if (!task.IsCompleted)
+        {
+            dialogWasShown = true;
+            progressWindow.ShowDialog();
+        }
+
+        return await task;
     }
 
     /// <summary>Safe to call from any thread that has access to Dispatcher.Invoke already applied by the caller.</summary>
@@ -39,10 +88,8 @@ public partial class ScanProgressWindow : Window
     }
 
     /// <summary>
-    /// For scans that don't have a stable "X of Y" count up front (Startup Manager,
-    /// Registry Cleaner) - switches the bar to an indeterminate "still working" state
-    /// and just narrates each step, rather than showing a determinate percentage that
-    /// would have to be a lie.
+    /// For scans that don't have a stable "X of Y" count up front - switches the bar
+    /// to an indeterminate "still working" state and narrates each step.
     /// </summary>
     public void ReportProgressText(string message)
     {
@@ -52,11 +99,6 @@ public partial class ScanProgressWindow : Window
 
     private DateTime _lastAnnouncement = DateTime.MinValue;
 
-    /// <summary>
-    /// Progress can arrive many times a second (e.g. "Checking scheduled task 37 of 210").
-    /// The text always updates, but the screen reader is only told about it every couple
-    /// of seconds, so it reads steady progress instead of cutting itself off constantly.
-    /// </summary>
     private void AnnounceThrottled(string message)
     {
         if (DateTime.UtcNow - _lastAnnouncement < TimeSpan.FromSeconds(2))
@@ -75,10 +117,7 @@ public partial class ScanProgressWindow : Window
         CancelButton.IsEnabled = false;
     }
 
-    private void CancelButton_Click(object sender, RoutedEventArgs e)
-    {
-        RequestCancel();
-    }
+    private void CancelButton_Click(object sender, RoutedEventArgs e) => RequestCancel();
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {

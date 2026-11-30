@@ -1,6 +1,6 @@
 using System.Runtime.Versioning;
-using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Localization;
+using UltraUninstaller.Core.Models;
 
 namespace UltraUninstaller.Core.Services;
 
@@ -19,13 +19,9 @@ public sealed class ForceUninstallOptions
 /// <summary>
 /// Runs the full Force Uninstall pipeline for one InstalledApp:
 ///   1. Native silent (QuietUninstallString, or UninstallString + inferred silent switch)
-///   2. MSI /quiet (folded into step 1 for MSI apps, kept as separate layer for reporting)
+///   2. MSI /quiet (or MSIX Remove-AppxPackage)
 ///   3. Force removal (files + registry + shortcuts + AppData), only if explicitly allowed
 ///      and only after a restore point / backup attempt.
-///
-/// Every step is reported through the steps list as it happens so a caller (the WPF
-/// layer) can announce it live via an accessible status region, not just show a
-/// progress bar.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class ForceUninstallOrchestrator
@@ -48,7 +44,11 @@ public sealed class ForceUninstallOrchestrator
     }
 
     /// <param name="onStep">Called synchronously as each step happens — wire this to an accessible live-region announcement in the UI.</param>
-    public async Task<UninstallResult> UninstallAsync(InstalledApp app, ForceUninstallOptions options, Action<UninstallStep>? onStep = null)
+    public async Task<UninstallResult> UninstallAsync(
+        InstalledApp app,
+        ForceUninstallOptions options,
+        Action<UninstallStep>? onStep = null,
+        CancellationToken cancellationToken = default)
     {
         var steps = new List<UninstallStep>();
         string? backupPath = null;
@@ -60,31 +60,48 @@ public sealed class ForceUninstallOrchestrator
             onStep?.Invoke(step);
         }
 
-        // --- Layer 1 & 2: native silent uninstall -----------------------------------
+        // --- Layer 1 & 2: native silent / MSI / MSIX uninstall ---------------------
         Report(L.F("Attempting silent uninstall of {0}", app.DisplayName), UninstallStepStatus.Started);
 
         var command = InstallerTypeDetector.BuildSilentCommand(app);
         if (command is not null)
         {
             var started = DateTime.UtcNow;
-            var runOutcome = await _silentRunner.RunAsync(command, options.SilentUninstallTimeout);
+            var runOutcome = await _silentRunner.RunAsync(command, options.SilentUninstallTimeout, cancellationToken);
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (command.Kind == InstallerKind.Msix)
+            {
+                if (runOutcome.Success)
+                {
+                    Report(L.F("{0} was removed silently.", app.DisplayName), UninstallStepStatus.Succeeded);
+                    return new UninstallResult { Success = true, LayerUsed = UninstallLayer.NativeSilent, Steps = steps, BackupPath = backupPath };
+                }
+
+                Report(L.T("Silent uninstall did not remove the app."), UninstallStepStatus.Failed, runOutcome.ErrorOutput);
+                return new UninstallResult
+                {
+                    Success = false,
+                    LayerUsed = UninstallLayer.Failed,
+                    Steps = steps,
+                    FailureReason = runOutcome.ErrorOutput ?? L.T("Could not remove the Microsoft Store package."),
+                    BackupPath = backupPath,
+                };
+            }
 
             // Some legitimate uninstallers exit non-zero even on success, so re-check
             // the registry directly instead of trusting the exit code alone.
             //
-            // Many uninstallers (NSIS, Inno Setup and others) copy themselves to Temp,
-            // start that copy and exit immediately, so "the process exited" does not mean
-            // "the uninstall is finished". Checking only once, right away, reported a
-            // still-running uninstall as failed - and with force removal allowed, deleted
-            // files underneath it. So keep checking until the entry disappears or the
-            // remaining time runs out.
+            // Many uninstallers (NSIS, Inno Setup) copy themselves to Temp, start that
+            // copy and exit 0 immediately, so only poll for disappearance when ExitCode == 0.
             var stillPresent = IsStillInstalled(app);
-            if (stillPresent && runOutcome.ExitCode is not null)
+            if (stillPresent && runOutcome.ExitCode == 0)
             {
                 var deadline = started + options.SilentUninstallTimeout;
                 while (stillPresent && DateTime.UtcNow < deadline)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(2));
+                    await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
                     stillPresent = IsStillInstalled(app);
                 }
             }
@@ -94,7 +111,11 @@ public sealed class ForceUninstallOrchestrator
                 Report(L.F("{0} was removed silently.", app.DisplayName), UninstallStepStatus.Succeeded,
                     runOutcome.Success ? null : L.T("Exit code was non-zero, but the app is confirmed gone from the registry."));
 
-                var layer = command.Kind == InstallerKind.Msi ? UninstallLayer.MsiQuiet : UninstallLayer.NativeSilent;
+                var layer = command.Kind == InstallerKind.Msi
+                    ? UninstallLayer.MsiQuiet
+                    : command.UsedInferredSwitch
+                        ? UninstallLayer.NativeWithInferredSilentSwitch
+                        : UninstallLayer.NativeSilent;
                 return new UninstallResult { Success = true, LayerUsed = layer, Steps = steps, BackupPath = backupPath };
             }
 
@@ -117,6 +138,8 @@ public sealed class ForceUninstallOrchestrator
                 BackupPath = backupPath,
             };
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (options.CreateRestorePointBeforeForceRemoval)
         {

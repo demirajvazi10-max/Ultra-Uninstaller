@@ -1,9 +1,11 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using Microsoft.Win32;
 using UltraUninstaller.Core.Localization;
 using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Services;
@@ -17,11 +19,6 @@ public partial class DiskAnalyzerWindow : Window
     private readonly ObservableCollection<FolderSizeItem> _items = new();
     private bool _scanInProgress;
 
-    /// <param name="initialPath">
-    /// When provided (e.g. launched via the Explorer right-click entry), the window
-    /// scans this folder immediately. When null (opened from the Tools menu), the
-    /// window waits for the user to press Scan — it never starts scanning on its own.
-    /// </param>
     public DiskAnalyzerWindow(string? initialPath = null)
     {
         InitializeComponent();
@@ -55,16 +52,52 @@ public partial class DiskAnalyzerWindow : Window
 
     private async void ScanButton_Click(object sender, RoutedEventArgs e) => await ScanCurrentPathAsync();
 
+    private async void BrowseButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = L.T("Select folder to analyze"),
+        };
+
+        var current = PathBox.Text.Trim();
+        if (Directory.Exists(current))
+            dialog.InitialDirectory = current;
+
+        if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
+        {
+            PathBox.Text = dialog.FolderName;
+            await ScanCurrentPathAsync();
+        }
+    }
+
     private async void PathBox_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
             await ScanCurrentPathAsync();
     }
 
-    private async void UpButton_Click(object sender, RoutedEventArgs e)
+    private async void UpButton_Click(object sender, RoutedEventArgs e) => await GoUpOneLevelAsync();
+
+    private async Task GoUpOneLevelAsync()
     {
         var current = PathBox.Text.Trim();
-        var parent = Directory.GetParent(current);
+        if (string.IsNullOrWhiteSpace(current))
+        {
+            SetStatus(L.T("Already at the top of the drive."));
+            return;
+        }
+
+        DirectoryInfo? parent;
+        try
+        {
+            parent = Directory.GetParent(Path.TrimEndingDirectorySeparator(current));
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.F("Could not go up from this path: {0}", ex.Message));
+            return;
+        }
+
         if (parent is null)
         {
             SetStatus(L.T("Already at the top of the drive."));
@@ -85,43 +118,61 @@ public partial class DiskAnalyzerWindow : Window
     private async void ResultsListView_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
+        {
             await DrillIntoCurrentRowAsync();
+        }
+        else if (e.Key == Key.Back)
+        {
+            e.Handled = true;
+            await GoUpOneLevelAsync();
+        }
+        else if (e.Key == Key.Delete && DeleteSelectedButton.IsEnabled)
+        {
+            await DeleteSelectedAsync();
+        }
     }
 
-    private async void ResultsListView_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    private async void ResultsListView_MouseDoubleClick(object sender, MouseButtonEventArgs e) => await DrillIntoCurrentRowAsync();
+
+    private async void ContextOpenFolder_Click(object sender, RoutedEventArgs e) => await DrillIntoCurrentRowAsync();
+
+    private void ContextOpenInExplorer_Click(object sender, RoutedEventArgs e)
     {
-        await DrillIntoCurrentRowAsync();
+        var selected = ResultsListView.SelectedItems.Cast<FolderSizeItem>().ToList();
+        if (selected.Count != 1)
+        {
+            SetStatus(L.T("Select exactly one folder to open in File Explorer."));
+            return;
+        }
+
+        var folder = selected[0].FullPath;
+        if (!Directory.Exists(folder))
+        {
+            SetStatus(L.F("Folder not found: {0}", folder));
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\"") { UseShellExecute = true });
+            SetStatus(L.F("Opened {0} in File Explorer.", selected[0].Name));
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.F("Could not open folder: {0}", ex.Message));
+        }
     }
 
-    private async void ContextOpenFolder_Click(object sender, RoutedEventArgs e)
-    {
-        await DrillIntoCurrentRowAsync();
-    }
+    private async void ContextDeleteSelected_Click(object sender, RoutedEventArgs e) => await DeleteSelectedAsync();
 
-    private async void ContextDeleteSelected_Click(object sender, RoutedEventArgs e)
-    {
-        await DeleteSelectedAsync();
-    }
+    private async void DeleteSelectedButton_Click(object sender, RoutedEventArgs e) => await DeleteSelectedAsync();
 
-    private async void DeleteSelectedButton_Click(object sender, RoutedEventArgs e)
-    {
-        await DeleteSelectedAsync();
-    }
+    private async void ContextForceDeleteSelected_Click(object sender, RoutedEventArgs e) => await ForceDeleteSelectedAsync();
 
-    private async void ContextForceDeleteSelected_Click(object sender, RoutedEventArgs e)
-    {
-        await ForceDeleteSelectedAsync();
-    }
-
-    private async void ForceDeleteSelectedButton_Click(object sender, RoutedEventArgs e)
-    {
-        await ForceDeleteSelectedAsync();
-    }
+    private async void ForceDeleteSelectedButton_Click(object sender, RoutedEventArgs e) => await ForceDeleteSelectedAsync();
 
     private async Task DrillIntoCurrentRowAsync()
     {
-        // Only drill down for a single, unambiguous selection - with several rows
-        // selected, Enter/double-click/"Open" doesn't have one clear target.
         if (ResultsListView.SelectedItems.Count != 1)
             return;
 
@@ -132,16 +183,10 @@ public partial class DiskAnalyzerWindow : Window
         await ScanCurrentPathAsync();
     }
 
-    /// <summary>
-    /// Runs a scan while a modal "Scanning..." dialog (progress bar + Cancel) is shown.
-    /// The dialog is only ever closed from here, once the scan Task has actually
-    /// finished (success, cancellation, or failure) — never by the dialog itself —
-    /// so there's no window of time where the dialog and the real state disagree.
-    /// </summary>
     private async Task ScanCurrentPathAsync()
     {
         if (_scanInProgress)
-            return; // A previous scan (e.g. from a fast double Enter) is still wrapping up; ignore re-entry rather than overlap two scans.
+            return;
 
         var path = PathBox.Text.Trim();
 
@@ -153,48 +198,16 @@ public partial class DiskAnalyzerWindow : Window
 
         _scanInProgress = true;
         ScanButton.IsEnabled = false;
+        BrowseButton.IsEnabled = false;
         UpButton.IsEnabled = false;
         _items.Clear();
         SetStatus(L.F("Scanning {0}...", path));
 
-        var progressWindow = new ScanProgressWindow { Owner = this };
-
-        var progress = new Progress<ScanProgress>(p =>
-        {
-            // Progress<T> already marshals to this (UI) thread's context, so it's
-            // safe to touch the window directly here.
-            progressWindow.ReportProgress(p);
-        });
-
-        var scanTask = _analyzer.ScanAsync(path, progress, progressWindow.Cts.Token);
-
-        // Whether we actually opened the modal dialog. A scan over an empty folder
-        // can complete synchronously (no subfolders means the method never hits a
-        // real await), in which case there's nothing to show and nothing to close.
-        // Both this flag and the continuation below run on the same UI-thread
-        // dispatcher, so there is no race between setting it and the continuation
-        // reading it — the continuation cannot run until we yield control (either
-        // by returning or by starting the nested pump in ShowDialog()).
-        var dialogWasShown = false;
-
-        _ = scanTask.ContinueWith(_ =>
-        {
-            if (dialogWasShown)
-            {
-                try { progressWindow.Close(); }
-                catch { /* Already closing/closed - nothing more to do. */ }
-            }
-        }, TaskScheduler.FromCurrentSynchronizationContext());
-
-        if (!scanTask.IsCompleted)
-        {
-            dialogWasShown = true;
-            progressWindow.ShowDialog();
-        }
-
         try
         {
-            var results = await scanTask;
+            var results = await ScanProgressWindow.RunWithScanProgressAsync(
+                this,
+                (progress, ct) => _analyzer.ScanAsync(path, progress, ct));
 
             foreach (var entry in results)
                 _items.Add(new FolderSizeItem(entry));
@@ -218,6 +231,7 @@ public partial class DiskAnalyzerWindow : Window
         finally
         {
             ScanButton.IsEnabled = true;
+            BrowseButton.IsEnabled = true;
             UpButton.IsEnabled = true;
             _scanInProgress = false;
         }
@@ -247,6 +261,7 @@ public partial class DiskAnalyzerWindow : Window
         }
 
         DeleteSelectedButton.IsEnabled = false;
+        ForceDeleteSelectedButton.IsEnabled = false;
         SetStatus(L.F("Deleting {0} to the Recycle Bin.", L.N(selected.Count, "{0} item", "{0} items")));
 
         var outcomes = new List<DeleteOutcome>();
@@ -254,8 +269,6 @@ public partial class DiskAnalyzerWindow : Window
         if (folderRows.Count > 0)
             outcomes.AddRange(await _analyzer.DeleteToRecycleBinAsync(folderRows));
 
-        // The "(files directly in this folder)" row: delete just those loose files,
-        // never the folder that's being viewed.
         foreach (var looseRow in selected.Where(i => !i.IsDrillable))
             outcomes.AddRange(await _analyzer.DeleteLooseFilesToRecycleBinAsync(looseRow.FullPath));
 
@@ -266,8 +279,6 @@ public partial class DiskAnalyzerWindow : Window
             ? L.F("{0} sent to the Recycle Bin.", L.N(succeeded, "{0} item", "{0} items"))
             : L.F("{0} deleted, {1} failed: {2}", L.N(succeeded, "{0} item", "{0} items"), failed.Count, string.Join("; ", failed.Select(f => $"{Path.GetFileName(f.Path)} - {f.Error}")));
 
-        // Re-scan first, then announce the result - the rescan's own "Scan complete"
-        // message used to replace it before a screen reader could read it.
         await ScanCurrentPathAsync();
         SetStatus(summary);
     }
@@ -281,8 +292,6 @@ public partial class DiskAnalyzerWindow : Window
             return;
         }
 
-        // Force delete is for stuck folders only. The loose-files row stands for the
-        // folder being viewed, and system/user folders must never be force-deleted.
         if (selected.Any(i => !i.IsDrillable))
         {
             SetStatus(L.T("Force delete works on folders only. Use normal delete for the files directly in this folder."));
@@ -357,8 +366,5 @@ public partial class DiskAnalyzerWindow : Window
         _ => L.T("an unknown method"),
     };
 
-    private void SetStatus(string message)
-    {
-        LiveAnnouncer.Announce(StatusText, message);
-    }
+    private void SetStatus(string message) => LiveAnnouncer.Announce(StatusText, message);
 }

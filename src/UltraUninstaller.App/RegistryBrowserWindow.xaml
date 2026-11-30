@@ -1,0 +1,95 @@
+<Window x:Class="UltraUninstaller.App.RegistryBrowserWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:l="clr-namespace:UltraUninstaller.App"
+        Title="{l:Tr 'Registry Browser - UltraUninstaller'}"
+        Height="680" Width="960"
+        MinHeight="480" MinWidth="640">
+
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="90"/>
+        </Grid.RowDefinitions>
+
+        <!-- Path bar -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,8" LastChildFill="True">
+            <Label Content="{l:Tr '_Registry path:'}" Target="{Binding ElementName=PathBox}" DockPanel.Dock="Left" VerticalAlignment="Center"/>
+            <Button x:Name="GoButton" Content="{l:Tr '_Open'}" DockPanel.Dock="Right" Click="GoButton_Click"
+                    AutomationProperties.Name="{l:Tr 'Open registry path'}" Width="80"/>
+            <TextBox x:Name="PathBox" Margin="8,0" VerticalAlignment="Center"
+                     AutomationProperties.Name="{l:Tr 'Registry path to browse'}"
+                     KeyDown="PathBox_KeyDown"/>
+        </DockPanel>
+
+        <!-- Navigation row -->
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,8">
+            <Button x:Name="UpButton" Content="{l:Tr '_Up one level'}" Click="UpButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Go up one registry key level'}"/>
+            <Button x:Name="RootsButton" Content="{l:Tr '_Root hives'}" Click="RootsButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Show root registry hives'}"/>
+        </StackPanel>
+
+        <!-- Entries list -->
+        <ListView x:Name="NodesListView" Grid.Row="2"
+                  AutomationProperties.Name="{l:Tr 'Registry keys and values'}"
+                  SelectionMode="Extended"
+                  VirtualizingPanel.IsVirtualizing="False"
+                  KeyDown="NodesListView_KeyDown"
+                  MouseDoubleClick="NodesListView_MouseDoubleClick"
+                  SelectionChanged="NodesListView_SelectionChanged">
+            <ListView.View>
+                <GridView>
+                    <GridViewColumn Header="{l:Tr 'Name'}" Width="280" DisplayMemberBinding="{Binding Name}"/>
+                    <GridViewColumn Header="{l:Tr 'Type'}" Width="140" DisplayMemberBinding="{Binding KindDisplay}"/>
+                    <GridViewColumn Header="{l:Tr 'Details'}" Width="420" DisplayMemberBinding="{Binding DetailsDisplay}"/>
+                </GridView>
+            </ListView.View>
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="AutomationProperties.Name" Value="{Binding AutomationName}"/>
+                </Style>
+            </ListView.ItemContainerStyle>
+            <ListView.ContextMenu>
+                <ContextMenu>
+                    <MenuItem Header="{l:Tr '_Open this key'}" Click="ContextOpenKey_Click"
+                              AutomationProperties.Name="{l:Tr 'Open selected registry key'}"/>
+                    <Separator/>
+                    <MenuItem Header="{l:Tr '_Copy path'}" Click="ContextCopyPath_Click"
+                              AutomationProperties.Name="{l:Tr 'Copy full registry path to clipboard'}"/>
+                    <MenuItem Header="{l:Tr 'Show _details'}" Click="ContextShowDetails_Click"
+                              AutomationProperties.Name="{l:Tr 'Show details for selected registry item'}"/>
+                    <Separator/>
+                    <MenuItem Header="{l:Tr '_Delete selected (backed up first)'}" Click="ContextDeleteSelected_Click"
+                              AutomationProperties.Name="{l:Tr 'Delete selected registry keys or values, backed up first'}"/>
+                    <MenuItem Header="{l:Tr 'F_orce delete key (grant permissions + backup)'}" Click="ContextForceDelete_Click"
+                              AutomationProperties.Name="{l:Tr 'Force delete selected registry key after granting permissions'}"/>
+                </ContextMenu>
+            </ListView.ContextMenu>
+        </ListView>
+
+        <!-- Action buttons -->
+        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,8,0,8">
+            <Button x:Name="DeleteSelectedButton" Content="{l:Tr '_Delete selected (backed up first)'}" Click="DeleteSelectedButton_Click"
+                    AutomationProperties.Name="{l:Tr 'Delete selected registry keys or values, backed up first'}" IsEnabled="False"/>
+            <Button x:Name="ForceDeleteButton" Content="{l:Tr 'F_orce delete key (last resort)'}" Click="ForceDeleteButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Force delete selected registry key after granting permissions'}" IsEnabled="False"/>
+        </StackPanel>
+
+        <!-- Live status -->
+        <TextBlock x:Name="StatusText" Grid.Row="4" FontWeight="Bold" Margin="0,0,0,4"
+                   AutomationProperties.Name="{l:Tr 'Current status'}"
+                   AutomationProperties.LiveSetting="Assertive"
+                   Text="{l:Tr 'Select a root hive or enter a registry path and press Open. Press Enter on a key to open it, or Backspace to go up.'}"/>
+
+        <ListBox x:Name="StepLogList" Grid.Row="5"
+                 AutomationProperties.Name="{l:Tr 'Registry browser step log'}"/>
+    </Grid>
+</Window>

@@ -1,9 +1,11 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using UltraUninstaller.Core.Localization;
-using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Services;
 
 namespace UltraUninstaller.App;
@@ -17,6 +19,20 @@ public partial class StartupManagerWindow : Window
     {
         InitializeComponent();
         ResultsListView.ItemsSource = _items;
+        ResultsListView.PreviewMouseRightButtonDown += ResultsListView_PreviewMouseRightButtonDown;
+    }
+
+    private void ResultsListView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var dep = (DependencyObject)e.OriginalSource;
+        while (dep is not null && dep is not ListViewItem)
+            dep = VisualTreeHelper.GetParent(dep);
+
+        if (dep is ListViewItem { IsSelected: false } item)
+        {
+            ResultsListView.SelectedItems.Clear();
+            item.IsSelected = true;
+        }
     }
 
     private async void ScanButton_Click(object sender, RoutedEventArgs e) => await ScanAsync();
@@ -26,6 +42,7 @@ public partial class StartupManagerWindow : Window
         var hasSelection = ResultsListView.SelectedItems.Count > 0;
         DisableSelectedButton.IsEnabled = hasSelection;
         EnableSelectedButton.IsEnabled = hasSelection;
+        DeleteSelectedButton.IsEnabled = hasSelection;
     }
 
     private async Task ScanAsync()
@@ -34,39 +51,12 @@ public partial class StartupManagerWindow : Window
         _items.Clear();
         StepLogList.Items.Clear();
 
-        var progressWindow = new ScanProgressWindow { Owner = this };
-        progressWindow.ReportProgressText(L.T("Starting scan..."));
-
-        var progress = new Progress<string>(message =>
-        {
-            progressWindow.ReportProgressText(message);
-            SetStatus(message);
-        });
-
-        var scanTask = _startupManager.ScanAsync(progress, progressWindow.Cts.Token);
-
-        // Same race-safe pattern as Disk Space Analyzer: only close the dialog if we
-        // actually opened it (a scan that finishes synchronously has nothing to close).
-        var dialogWasShown = false;
-
-        _ = scanTask.ContinueWith(_ =>
-        {
-            if (dialogWasShown)
-            {
-                try { progressWindow.Close(); }
-                catch { /* Already closing/closed - nothing more to do. */ }
-            }
-        }, TaskScheduler.FromCurrentSynchronizationContext());
-
-        if (!scanTask.IsCompleted)
-        {
-            dialogWasShown = true;
-            progressWindow.ShowDialog();
-        }
-
         try
         {
-            var results = await scanTask;
+            var results = await ScanProgressWindow.RunWithTextProgressAsync(
+                this,
+                L.T("Starting scan..."),
+                (progress, ct) => _startupManager.ScanAsync(progress, ct));
 
             foreach (var item in results)
                 _items.Add(new StartupItemListItem(item));
@@ -96,6 +86,40 @@ public partial class StartupManagerWindow : Window
     private async void DisableSelectedButton_Click(object sender, RoutedEventArgs e) => await SetSelectedEnabledAsync(false);
 
     private async void EnableSelectedButton_Click(object sender, RoutedEventArgs e) => await SetSelectedEnabledAsync(true);
+
+    private async void ContextDeleteSelected_Click(object sender, RoutedEventArgs e) => await DeleteSelectedAsync();
+
+    private async void DeleteSelectedButton_Click(object sender, RoutedEventArgs e) => await DeleteSelectedAsync();
+
+    private void ContextOpenLocation_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = ResultsListView.SelectedItems.Cast<StartupItemListItem>().ToList();
+        if (selected.Count != 1)
+        {
+            SetStatus(L.T("Select exactly one item to open its file location."));
+            return;
+        }
+
+        var path = selected[0].Item.FilePath;
+        if (!string.IsNullOrWhiteSpace(path))
+            path = Environment.ExpandEnvironmentVariables(path);
+
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            SetStatus(L.F("File path is not known or no longer exists for {0}.", selected[0].Name));
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            SetStatus(L.F("Opened file location for {0}.", selected[0].Name));
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.F("Could not open folder: {0}", ex.Message));
+        }
+    }
 
     private void ContextShowDetails_Click(object sender, RoutedEventArgs e)
     {
@@ -136,11 +160,6 @@ public partial class StartupManagerWindow : Window
 
         try
         {
-            // Route through explorer.exe rather than launching the URL directly: when
-            // UltraUninstaller is running elevated (as it usually is), a direct
-            // ShellExecute of a URL can silently fail to hand off to the browser
-            // across the elevation boundary. explorer.exe runs at the normal user
-            // integrity level and reliably brokers the handoff.
             Process.Start(new ProcessStartInfo("explorer.exe", url) { UseShellExecute = true });
             SetStatus(L.F("Opened a web search for {0} in your browser.", item.Name));
         }
@@ -153,7 +172,7 @@ public partial class StartupManagerWindow : Window
     private async Task SetSelectedEnabledAsync(bool enable)
     {
         var selected = ResultsListView.SelectedItems.Cast<StartupItemListItem>()
-            .Where(i => i.IsEnabled != enable) // Skip items already in the requested state.
+            .Where(i => i.IsEnabled != enable)
             .ToList();
 
         if (selected.Count == 0)
@@ -180,6 +199,7 @@ public partial class StartupManagerWindow : Window
 
         DisableSelectedButton.IsEnabled = false;
         EnableSelectedButton.IsEnabled = false;
+        DeleteSelectedButton.IsEnabled = false;
         StepLogList.Items.Clear();
 
         var succeeded = 0;
@@ -204,9 +224,6 @@ public partial class StartupManagerWindow : Window
             }
         }
 
-        // Re-scan so the list shows the real state, then announce the result LAST -
-        // otherwise the rescan's "Found N startup items" message would be the only thing
-        // the screen reader says, and it would sound as if nothing had happened.
         await ScanAsync();
 
         var summary = enable
@@ -220,8 +237,65 @@ public partial class StartupManagerWindow : Window
         SetStatus(summary);
     }
 
-    private void SetStatus(string message)
+    private async Task DeleteSelectedAsync()
     {
-        LiveAnnouncer.Announce(StatusText, message);
+        var selected = ResultsListView.SelectedItems.Cast<StartupItemListItem>().ToList();
+        if (selected.Count == 0)
+        {
+            SetStatus(L.T("Nothing is selected. Select one or more items first."));
+            return;
+        }
+
+        var names = string.Join(", ", selected.Select(i => i.Name));
+        var confirm = MessageBox.Show(
+            L.F("Delete {0} from startup?", L.N(selected.Count, "{0} item", "{0} items")) + "\n\n" + names + "\n\n" +
+            L.T("Registry Run entries are backed up as a .reg file first, and Startup shortcuts are sent to the Recycle Bin."),
+            L.T("Confirm removal"),
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes)
+        {
+            SetStatus(L.T("Cancelled."));
+            return;
+        }
+
+        DisableSelectedButton.IsEnabled = false;
+        EnableSelectedButton.IsEnabled = false;
+        DeleteSelectedButton.IsEnabled = false;
+        StepLogList.Items.Clear();
+
+        var succeeded = 0;
+        var failures = new List<string>();
+
+        foreach (var item in selected)
+        {
+            SetStatus(L.F("Removing {0}...", item.Name));
+
+            var outcome = await _startupManager.DeleteAsync(item.Item);
+            if (outcome.Success)
+            {
+                succeeded++;
+                var line = $"{item.Name}: {L.T("removed")}" +
+                           (outcome.BackupPath is not null ? " " + L.F("(backed up to {0})", outcome.BackupPath) : string.Empty);
+                StepLogList.Items.Add(line);
+            }
+            else
+            {
+                var line = L.F("{0}: FAILED - {1}", item.Name, outcome.Error);
+                failures.Add(line);
+                StepLogList.Items.Add(line);
+            }
+        }
+
+        await ScanAsync();
+
+        var summary = L.F("Done. {0} of {1} removed.", succeeded, L.N(selected.Count, "{0} item", "{0} items"));
+        if (failures.Count > 0)
+            summary += " " + string.Join(" ", failures);
+
+        SetStatus(summary);
     }
+
+    private void SetStatus(string message) => LiveAnnouncer.Announce(StatusText, message);
 }

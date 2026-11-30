@@ -20,8 +20,6 @@
                     AutomationProperties.Name="{l:Tr 'Scan everything that runs at startup or logon'}"/>
         </StackPanel>
 
-        <!-- Checks Registry Run, the Startup folder, logon-triggered Scheduled Tasks, and
-             services set to Automatic - not just Run keys like most basic tools. -->
         <ListView x:Name="ResultsListView" Grid.Row="1"
                   AutomationProperties.Name="{l:Tr 'Startup items'}"
                   SelectionMode="Extended"
@@ -47,7 +45,11 @@
                               AutomationProperties.Name="{l:Tr 'Disable selected startup items'}"/>
                     <MenuItem Header="{l:Tr '_Enable selected'}" Click="ContextEnableSelected_Click"
                               AutomationProperties.Name="{l:Tr 'Enable selected startup items'}"/>
+                    <MenuItem Header="{l:Tr 'De_lete selected'}" Click="ContextDeleteSelected_Click"
+                              AutomationProperties.Name="{l:Tr 'Delete selected startup items'}"/>
                     <Separator/>
+                    <MenuItem Header="{l:Tr '_Open file location'}" Click="ContextOpenLocation_Click"
+                              AutomationProperties.Name="{l:Tr 'Open file location in File Explorer'}"/>
                     <MenuItem Header="{l:Tr 'Show _details'}" Click="ContextShowDetails_Click"
                               AutomationProperties.Name="{l:Tr 'Show details for the selected item'}"/>
                     <MenuItem Header="{l:Tr '_Search online for information about this'}" Click="ContextSearchOnline_Click"
@@ -60,7 +62,11 @@
             <Button x:Name="DisableSelectedButton" Content="{l:Tr '_Disable selected'}" Click="DisableSelectedButton_Click"
                     AutomationProperties.Name="{l:Tr 'Disable selected startup items'}" IsEnabled="False"/>
             <Button x:Name="EnableSelectedButton" Content="{l:Tr '_Enable selected'}" Click="EnableSelectedButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
                     AutomationProperties.Name="{l:Tr 'Enable selected startup items'}" IsEnabled="False"/>
+            <Button x:Name="DeleteSelectedButton" Content="{l:Tr 'De_lete selected'}" Click="DeleteSelectedButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Delete selected startup items'}" IsEnabled="False"/>
         </StackPanel>
 
         <TextBlock x:Name="StatusText" Grid.Row="3" FontWeight="Bold" Margin="0,0,0,4"

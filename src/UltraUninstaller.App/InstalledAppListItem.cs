@@ -21,22 +21,31 @@ public sealed class InstalledAppListItem
     public string? Publisher => App.Publisher;
     public string? InstallLocation => App.InstallLocation;
 
+    public string InstallerTypeDisplay => App.DetectedInstallerKind switch
+    {
+        InstallerKind.Msi => "MSI",
+        InstallerKind.Msix => L.T("Microsoft Store (MSIX)"),
+        InstallerKind.InnoSetup => "Inno Setup",
+        InstallerKind.NsisSetup => "NSIS",
+        InstallerKind.InstallShield => "InstallShield",
+        InstallerKind.Squirrel => "Squirrel",
+        _ => L.T("Standard"),
+    };
+
     public string EstimatedSizeDisplay =>
         App.EstimatedSizeKb is long kb
             ? string.Format(L.Culture, "{0:0.#} MB", kb / 1024.0)
             : L.T("Unknown");
 
     /// <summary>
-    /// What a screen reader announces for this row. WPF's ListView+GridView does not
-    /// automatically give each row a meaningful accessible Name - JAWS tends to read
-    /// the visible column text anyway, but NVDA strictly needs this set explicitly or
-    /// it announces nothing useful for the row. Bound via ItemContainerStyle.
+    /// What a screen reader announces for this row.
     /// </summary>
     public string AutomationName => string.Join(", ", new[]
     {
         DisplayName,
         !string.IsNullOrWhiteSpace(DisplayVersion) ? L.F("version {0}", DisplayVersion) : null,
         !string.IsNullOrWhiteSpace(Publisher) ? L.F("publisher {0}", Publisher) : null,
+        InstallerTypeDisplay,
         EstimatedSizeDisplay,
         !string.IsNullOrWhiteSpace(InstallLocation) ? L.F("installed at {0}", InstallLocation) : null,
     }.Where(s => !string.IsNullOrWhiteSpace(s)));

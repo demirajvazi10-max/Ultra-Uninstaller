@@ -37,37 +37,13 @@ public partial class HealthDashboardWindow : Window
         ScoreText.Text = "--";
         GradeText.Text = L.T("Checking...");
 
-        var progressWindow = new ScanProgressWindow { Owner = this };
-        progressWindow.ReportProgressText(L.T("Starting health check..."));
-
-        var progress = new Progress<string>(message =>
-        {
-            progressWindow.ReportProgressText(message);
-            SetStatus(message);
-        });
-
-        var runTask = _healthService.RunAsync(progress, progressWindow.Cts.Token);
-
-        var dialogWasShown = false;
-
-        _ = runTask.ContinueWith(_ =>
-        {
-            if (dialogWasShown)
-            {
-                try { progressWindow.Close(); }
-                catch { /* Already closing/closed - nothing more to do. */ }
-            }
-        }, TaskScheduler.FromCurrentSynchronizationContext());
-
-        if (!runTask.IsCompleted)
-        {
-            dialogWasShown = true;
-            progressWindow.ShowDialog();
-        }
-
         try
         {
-            var report = await runTask;
+            var report = await ScanProgressWindow.RunWithTextProgressAsync(
+                this,
+                L.T("Starting health check..."),
+                (progress, ct) => _healthService.RunAsync(progress, ct));
+
             DisplayReport(report);
         }
         catch (OperationCanceledException)
@@ -107,8 +83,5 @@ public partial class HealthDashboardWindow : Window
             : L.F("Health check complete. Score {0} out of 100, grade {1}. {2} affected the score - see the list below.", report.Score, report.Grade, L.N(report.Factors.Count, "{0} factor", "{0} factors")));
     }
 
-    private void SetStatus(string message)
-    {
-        LiveAnnouncer.Announce(StatusText, message);
-    }
+    private void SetStatus(string message) => LiveAnnouncer.Announce(StatusText, message);
 }

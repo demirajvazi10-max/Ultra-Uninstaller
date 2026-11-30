@@ -2,6 +2,8 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using UltraUninstaller.Core.Localization;
 using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Services;
@@ -13,13 +15,26 @@ public partial class RegistryCleanerWindow : Window
     private readonly RegistryCleanerService _cleaner = new();
     private readonly ObservableCollection<RegistryIssueListItem> _items = new();
 
-    /// <summary>Everything the last scan found, including ignored items (the list shows a filtered view).</summary>
     private List<RegistryIssue> _allIssues = new();
 
     public RegistryCleanerWindow()
     {
         InitializeComponent();
         ResultsListView.ItemsSource = _items;
+        ResultsListView.PreviewMouseRightButtonDown += ResultsListView_PreviewMouseRightButtonDown;
+    }
+
+    private void ResultsListView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var dep = (DependencyObject)e.OriginalSource;
+        while (dep is not null && dep is not ListViewItem)
+            dep = VisualTreeHelper.GetParent(dep);
+
+        if (dep is ListViewItem { IsSelected: false } item)
+        {
+            ResultsListView.SelectedItems.Clear();
+            item.IsSelected = true;
+        }
     }
 
     private async void ScanButton_Click(object sender, RoutedEventArgs e) => await ScanAsync();
@@ -35,37 +50,13 @@ public partial class RegistryCleanerWindow : Window
         _items.Clear();
         StepLogList.Items.Clear();
 
-        var progressWindow = new ScanProgressWindow { Owner = this };
-        progressWindow.ReportProgressText(L.T("Starting scan..."));
-
-        var progress = new Progress<string>(message =>
-        {
-            progressWindow.ReportProgressText(message);
-            SetStatus(message);
-        });
-
-        var scanTask = _cleaner.ScanAsync(progress, progressWindow.Cts.Token, includeIgnored: true);
-
-        var dialogWasShown = false;
-
-        _ = scanTask.ContinueWith(_ =>
-        {
-            if (dialogWasShown)
-            {
-                try { progressWindow.Close(); }
-                catch { /* Already closing/closed - nothing more to do. */ }
-            }
-        }, TaskScheduler.FromCurrentSynchronizationContext());
-
-        if (!scanTask.IsCompleted)
-        {
-            dialogWasShown = true;
-            progressWindow.ShowDialog();
-        }
-
         try
         {
-            _allIssues = (await scanTask).ToList();
+            _allIssues = (await ScanProgressWindow.RunWithTextProgressAsync(
+                this,
+                L.T("Starting scan..."),
+                (progress, ct) => _cleaner.ScanAsync(progress, ct, includeIgnored: true))).ToList();
+
             RefreshList();
             SetStatus(BuildScanSummary());
         }
@@ -127,11 +118,6 @@ public partial class RegistryCleanerWindow : Window
 
         try
         {
-            // Route through explorer.exe rather than launching the URL directly: when
-            // UltraUninstaller is running elevated (as it usually is), a direct
-            // ShellExecute of a URL can silently fail to hand off to the browser
-            // across the elevation boundary. explorer.exe runs at the normal user
-            // integrity level and reliably brokers the handoff.
             Process.Start(new ProcessStartInfo("explorer.exe", url) { UseShellExecute = true });
             SetStatus(L.F("Opened a web search for {0} in your browser.", issue.DisplayName));
         }
@@ -203,8 +189,6 @@ public partial class RegistryCleanerWindow : Window
 
         SetStatus(L.F("Done. {0} of {1} changed.", removedItems.Count, L.N(selected.Count, "{0} item", "{0} items")));
     }
-
-    // --- Ignoring items ------------------------------------------------------------------
 
     private void RefreshList()
     {
@@ -293,8 +277,5 @@ public partial class RegistryCleanerWindow : Window
         SetStatus(L.F("{0} will be reported again.", L.N(selected.Count, "{0} item", "{0} items")));
     }
 
-    private void SetStatus(string message)
-    {
-        LiveAnnouncer.Announce(StatusText, message);
-    }
+    private void SetStatus(string message) => LiveAnnouncer.Announce(StatusText, message);
 }

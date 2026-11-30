@@ -1,7 +1,8 @@
 using System.Runtime.Versioning;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
-using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Localization;
+using UltraUninstaller.Core.Models;
 
 namespace UltraUninstaller.Core.Services;
 
@@ -9,11 +10,8 @@ namespace UltraUninstaller.Core.Services;
 /// The last-resort layer: used only when neither the app's own quiet uninstall
 /// string nor a silent switch we inferred actually removed it. Manually deletes
 /// the install folder, the registry Uninstall entry, Start Menu / Desktop
-/// shortcuts, and known AppData/LocalAppData/ProgramData remnants.
-///
-/// This is only ever called after BackupService has made a restore point and/or
-/// folder backup — this class assumes that already happened and does not create
-/// backups itself, to keep the two responsibilities separate.
+/// shortcuts, and known AppData/LocalAppData/LocalLow/ProgramData remnants.
+/// Also provides FindLeftovers / RemoveLeftovers for post-uninstall cleanup.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class ForceRemovalService
@@ -37,7 +35,7 @@ public sealed class ForceRemovalService
 
         try
         {
-            Directory.Delete(app.InstallLocation, recursive: true);
+            SafeFileOperations.DeleteDirectorySafely(app.InstallLocation);
             return true;
         }
         catch (Exception ex)
@@ -57,8 +55,11 @@ public sealed class ForceRemovalService
         try
         {
             var (baseKey, subKeyPath) = ResolveBaseKeyAndUninstallSubPath(app);
-            using var uninstallKey = baseKey.OpenSubKey(subKeyPath, writable: true);
-            uninstallKey?.DeleteSubKeyTree(app.RegistryKeyName, throwOnMissingSubKey: false);
+            using (baseKey)
+            using (var uninstallKey = baseKey.OpenSubKey(subKeyPath, writable: true))
+            {
+                uninstallKey?.DeleteSubKeyTree(app.RegistryKeyName, throwOnMissingSubKey: false);
+            }
             return true;
         }
         catch (Exception ex)
@@ -69,13 +70,145 @@ public sealed class ForceRemovalService
     }
 
     /// <summary>
-    /// Removes Start Menu and Desktop shortcuts that reference the app by name.
-    /// Matches by the app's display name against the .lnk file name, which is how
-    /// nearly every installer names its shortcuts.
+    /// Removes Start Menu and Desktop shortcuts that reference the app.
     /// </summary>
     public IReadOnlyList<string> RemoveShortcuts(InstalledApp app)
     {
         var removed = new List<string>();
+        foreach (var shortcut in FindShortcuts(app))
+        {
+            try
+            {
+                File.SetAttributes(shortcut, FileAttributes.Normal);
+                File.Delete(shortcut);
+                removed.Add(shortcut);
+            }
+            catch
+            {
+                // Leftover shortcut is cosmetic, not worth failing the uninstall over.
+            }
+        }
+
+        return removed;
+    }
+
+    /// <summary>
+    /// Removes known leftover-data folders under AppData\Roaming, AppData\Local,
+    /// AppData\LocalLow, and ProgramData whose folder name matches the app's display name.
+    /// </summary>
+    public IReadOnlyList<string> RemoveAppDataRemnants(InstalledApp app)
+    {
+        var removed = new List<string>();
+        foreach (var candidate in FindAppDataRemnants(app))
+        {
+            try
+            {
+                SafeFileOperations.DeleteDirectorySafely(candidate);
+                removed.Add(candidate);
+            }
+            catch
+            {
+                // A locked/leftover data folder shouldn't abort the whole force-removal.
+            }
+        }
+
+        return removed;
+    }
+
+    /// <summary>
+    /// Scans for leftover install folders, shortcuts, and AppData folders belonging to
+    /// <paramref name="app"/> (typically called after a standard silent uninstall succeeds).
+    /// Does not delete anything on its own.
+    /// </summary>
+    public IReadOnlyList<LeftoverItem> FindLeftovers(InstalledApp app)
+    {
+        var leftovers = new List<LeftoverItem>();
+
+        if (!string.IsNullOrWhiteSpace(app.InstallLocation)
+            && Directory.Exists(app.InstallLocation)
+            && !PathSafety.IsProtected(app.InstallLocation))
+        {
+            var (size, _) = SafeFileOperations.GetDirectorySize(app.InstallLocation);
+            leftovers.Add(new LeftoverItem
+            {
+                Kind = LeftoverKind.InstallFolder,
+                Path = app.InstallLocation,
+                SizeBytes = size,
+            });
+        }
+
+        foreach (var shortcut in FindShortcuts(app))
+        {
+            long size = 0;
+            try { size = new FileInfo(shortcut).Length; } catch { }
+            leftovers.Add(new LeftoverItem
+            {
+                Kind = LeftoverKind.Shortcut,
+                Path = shortcut,
+                SizeBytes = size,
+            });
+        }
+
+        foreach (var folder in FindAppDataRemnants(app))
+        {
+            var (size, _) = SafeFileOperations.GetDirectorySize(folder);
+            leftovers.Add(new LeftoverItem
+            {
+                Kind = LeftoverKind.AppDataFolder,
+                Path = folder,
+                SizeBytes = size,
+            });
+        }
+
+        return leftovers;
+    }
+
+    /// <summary>
+    /// Deletes the user-selected leftover items safely (to Recycle Bin first if possible,
+    /// falling back to safe delete when needed).
+    /// </summary>
+    public IReadOnlyList<DeleteOutcome> RemoveLeftovers(IEnumerable<LeftoverItem> items)
+    {
+        var outcomes = new List<DeleteOutcome>();
+        foreach (var item in items)
+        {
+            try
+            {
+                if (item.Kind == LeftoverKind.Shortcut)
+                {
+                    if (File.Exists(item.Path))
+                    {
+                        File.SetAttributes(item.Path, FileAttributes.Normal);
+                        File.Delete(item.Path);
+                    }
+                    outcomes.Add(new DeleteOutcome(item.Path, true, null));
+                }
+                else
+                {
+                    if (PathSafety.IsProtected(item.Path))
+                    {
+                        outcomes.Add(new DeleteOutcome(item.Path, false,
+                            L.F("Skipped: {0} is a system or shared folder, not this program's own folder.", item.Path)));
+                        continue;
+                    }
+
+                    if (Directory.Exists(item.Path))
+                        SafeFileOperations.DeleteDirectorySafely(item.Path);
+
+                    outcomes.Add(new DeleteOutcome(item.Path, true, null));
+                }
+            }
+            catch (Exception ex)
+            {
+                outcomes.Add(new DeleteOutcome(item.Path, false, ex.Message));
+            }
+        }
+
+        return outcomes;
+    }
+
+    private static IEnumerable<string> FindShortcuts(InstalledApp app)
+    {
         var searchRoots = new[]
         {
             Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
@@ -84,90 +217,84 @@ public sealed class ForceRemovalService
             Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
         };
 
-        foreach (var root in searchRoots.Where(Directory.Exists))
+        foreach (var root in searchRoots.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             IEnumerable<string> matches;
             try
             {
-                // Only shortcuts that clearly belong to this program: its exact name, its
-                // "Uninstall <name>" entry, or anything pointing into its install folder.
-                // (Earlier versions removed every shortcut whose name merely CONTAINED the
-                // program name, so a program called e.g. "Go" took unrelated shortcuts with it.)
                 matches = Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories)
                     .Where(f => ShortcutBelongsTo(f, app))
                     .ToList();
             }
             catch
             {
-                continue; // Skip roots we can't enumerate (permissions), don't fail the whole operation.
+                continue;
             }
 
-            foreach (var shortcut in matches)
-            {
-                try
-                {
-                    File.Delete(shortcut);
-                    removed.Add(shortcut);
-                }
-                catch
-                {
-                    // Leftover shortcut is cosmetic, not worth failing the uninstall over.
-                }
-            }
+            foreach (var match in matches)
+                yield return match;
         }
-
-        return removed;
     }
 
-    /// <summary>
-    /// Removes known leftover-data folders under AppData\Roaming, AppData\Local and
-    /// ProgramData whose folder name matches the app's display name or publisher.
-    /// Returns the list of folders it removed, so the caller can report exactly
-    /// what was cleaned up rather than a vague "done".
-    /// </summary>
-    public IReadOnlyList<string> RemoveAppDataRemnants(InstalledApp app)
+    private static IEnumerable<string> FindAppDataRemnants(InstalledApp app)
     {
-        var removed = new List<string>();
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var localLow = string.IsNullOrEmpty(userProfile) ? string.Empty : Path.Combine(userProfile, "AppData", "LocalLow");
+
         var candidateRoots = new[]
         {
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),      // Roaming
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), // Local
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),// ProgramData
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),       // Roaming
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),  // Local
+            localLow,                                                                   // LocalLow
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), // ProgramData
         };
 
-        // Only folders named after the program itself (also inside its publisher's folder).
-        // Earlier versions also deleted a folder named after the PUBLISHER - with a
-        // publisher like "Mozilla" or "Microsoft" that meant wiping other programs' data
-        // (Firefox profiles, Office settings...). Never again.
-        var displayName = SafeFolderName(app.DisplayName);
+        var appNames = BuildCandidateAppFolderNames(app.DisplayName);
+        if (appNames.Count == 0)
+            yield break;
+
         var publisher = SafeFolderName(app.Publisher);
-        if (displayName is null)
-            return removed;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var root in candidateRoots.Where(Directory.Exists))
+        foreach (var root in candidateRoots.Where(r => !string.IsNullOrWhiteSpace(r) && Directory.Exists(r)))
         {
-            var candidates = new List<string> { Path.Combine(root, displayName) };
-            if (publisher is not null)
-                candidates.Add(Path.Combine(root, publisher, displayName));
-
-            foreach (var candidate in candidates)
+            foreach (var appName in appNames)
             {
-                if (!Directory.Exists(candidate) || PathSafety.IsProtected(candidate))
-                    continue;
+                var candidates = new List<string> { Path.Combine(root, appName) };
+                if (publisher is not null)
+                    candidates.Add(Path.Combine(root, publisher, appName));
 
-                try
+                foreach (var candidate in candidates)
                 {
-                    Directory.Delete(candidate, recursive: true);
-                    removed.Add(candidate);
-                }
-                catch
-                {
-                    // A locked/leftover data folder shouldn't abort the whole force-removal.
+                    if (!seen.Add(candidate))
+                        continue;
+
+                    if (!Directory.Exists(candidate) || PathSafety.IsProtected(candidate))
+                        continue;
+
+                    yield return candidate;
                 }
             }
         }
+    }
 
-        return removed;
+    private static List<string> BuildCandidateAppFolderNames(string? displayName)
+    {
+        var results = new List<string>();
+        var exact = SafeFolderName(displayName);
+        if (exact is not null)
+            results.Add(exact);
+
+        if (!string.IsNullOrWhiteSpace(displayName))
+        {
+            // Strip common trailing version/architecture tags (e.g. "VLC media player 3.0.21" or "App (64-bit)").
+            var stripped = Regex.Replace(displayName.Trim(), @"\s+(?:v?\d+(?:\.\d+)+|\((?:x86|x64|64-bit|32-bit)\))$", string.Empty, RegexOptions.IgnoreCase).Trim();
+            var safeStripped = SafeFolderName(stripped);
+            if (safeStripped is not null && safeStripped.Length >= 4 && !results.Contains(safeStripped, StringComparer.OrdinalIgnoreCase))
+                results.Add(safeStripped);
+        }
+
+        return results;
     }
 
     private static bool ShortcutBelongsTo(string shortcutPath, InstalledApp app)

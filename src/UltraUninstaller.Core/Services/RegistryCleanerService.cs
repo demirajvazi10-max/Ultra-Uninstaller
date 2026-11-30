@@ -1,7 +1,8 @@
 using System.Runtime.Versioning;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
-using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Localization;
+using UltraUninstaller.Core.Models;
 
 namespace UltraUninstaller.Core.Services;
 
@@ -23,12 +24,10 @@ public sealed record RegistryRemoveOutcome(bool Success, string? Error, string? 
 ///   3. Security Review - structural persistence/hijack techniques with well-
 ///      documented, near-zero legitimate consumer use: Image File Execution
 ///      Options Debugger redirection, Winlogon Shell/Userinit tampering, and a
-///      non-empty AppInit_DLLs. These are real, specific, MITRE ATT&CK-documented
-///      techniques, not guesses - but still always framed as "review this", never
-///      "this is malware", since a pattern match is not a verdict.
+///      non-empty AppInit_DLLs (checked on both 64-bit and WOW6432Node views).
 ///   4. Suspicious Startup Commands - a Run-at-startup entry whose command line
 ///      contains a known "living off the land" pattern (encoded PowerShell,
-///      mshta/regsvr32/certutil fetching from a URL) - the same reasoning applies.
+///      mshta/regsvr32/certutil fetching from a URL).
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class RegistryCleanerService
@@ -45,30 +44,46 @@ public sealed class RegistryCleanerService
 
     private const string RunKeySubPath64 = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string RunKeySubPathWow = @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
-    private const string IfeoSubPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+    private const string IfeoSubPath64 = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+    private const string IfeoSubPathWow = @"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
     private const string WinlogonSubPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
-    private const string WindowsNtSubPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
+    private const string WindowsNtSubPath64 = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
+    private const string WindowsNtSubPathWow = @"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows";
     private const string CorrectShell = "explorer.exe";
 
     /// <summary>Known "living off the land" abuse patterns: (label, check). Deliberately a short, high-confidence list - not an attempt at a full malware signature database.</summary>
     private static readonly (string Label, Func<string, bool> IsMatch)[] SuspiciousCommandPatterns =
     {
-        (L.T("an encoded/obfuscated PowerShell command"), c => c.Contains("powershell", StringComparison.OrdinalIgnoreCase) &&
-            (c.Contains("-enc", StringComparison.OrdinalIgnoreCase) || c.Contains("-encodedcommand", StringComparison.OrdinalIgnoreCase))),
-        (L.T("mshta.exe fetching content from a web address"), c => c.Contains("mshta", StringComparison.OrdinalIgnoreCase) &&
-            (c.Contains("http://", StringComparison.OrdinalIgnoreCase) || c.Contains("https://", StringComparison.OrdinalIgnoreCase))),
-        (L.T("regsvr32.exe registering a component from a web address"), c => c.Contains("regsvr32", StringComparison.OrdinalIgnoreCase) &&
-            c.Contains("/i:http", StringComparison.OrdinalIgnoreCase)),
-        (L.T("certutil.exe used to download or decode a file (a known trick to fetch payloads)"), c => c.Contains("certutil", StringComparison.OrdinalIgnoreCase) &&
-            (c.Contains("-urlcache", StringComparison.OrdinalIgnoreCase) || c.Contains("-decode", StringComparison.OrdinalIgnoreCase))),
-        (L.T("rundll32.exe pointed at a web address instead of a local file"), c => c.Contains("rundll32", StringComparison.OrdinalIgnoreCase) &&
-            (c.Contains("http://", StringComparison.OrdinalIgnoreCase) || c.Contains("https://", StringComparison.OrdinalIgnoreCase))),
+        (L.T("an encoded/obfuscated PowerShell command"),
+            c => Regex.IsMatch(c, @"(?i)\bpowershell(?:\.exe)?\b")
+                 && Regex.IsMatch(c, @"(?i)(?:^|\s)[-/](?:e|en|enc|encodedcommand)(?:\s|$)")),
+        (L.T("mshta.exe fetching content from a web address"),
+            c => Regex.IsMatch(c, @"(?i)\bmshta(?:\.exe)?\b")
+                 && Regex.IsMatch(c, @"(?i)https?://")),
+        (L.T("regsvr32.exe registering a component from a web address"),
+            c => Regex.IsMatch(c, @"(?i)\bregsvr32(?:\.exe)?\b")
+                 && Regex.IsMatch(c, @"(?i)(?:^|\s)/i:https?://")),
+        (L.T("certutil.exe used to download or decode a file (a known trick to fetch payloads)"),
+            c => Regex.IsMatch(c, @"(?i)\bcertutil(?:\.exe)?\b")
+                 && Regex.IsMatch(c, @"(?i)(?:^|\s)[-/](?:urlcache|decode)(?:\s|$)")),
+        (L.T("rundll32.exe pointed at a web address instead of a local file"),
+            c => Regex.IsMatch(c, @"(?i)\brundll32(?:\.exe)?\b")
+                 && Regex.IsMatch(c, @"(?i)https?://")),
     };
 
     public RegistryCleanerService(InstalledAppScanner? appScanner = null, BackupService? backup = null)
     {
         _appScanner = appScanner ?? new InstalledAppScanner();
         _backup = backup ?? new BackupService();
+    }
+
+    internal static string? MatchSuspiciousCommandLabel(string rawCommand)
+    {
+        if (string.IsNullOrWhiteSpace(rawCommand))
+            return null;
+
+        var match = SuspiciousCommandPatterns.FirstOrDefault(p => p.IsMatch(rawCommand));
+        return match.Label;
     }
 
     /// <param name="includeIgnored">
@@ -124,7 +139,7 @@ public sealed class RegistryCleanerService
 
         try
         {
-            var baseKey = OpenBaseKey(issue.Scope);
+            using var baseKey = OpenBaseKey(issue.Scope);
             using var parentKey = baseKey.OpenSubKey(issue.ParentKeyPath, writable: true);
 
             if (parentKey is null)
@@ -214,21 +229,8 @@ public sealed class RegistryCleanerService
         return issues;
     }
 
-    /// <summary>
-    /// True only when we're genuinely confident the file is gone - never on mere
-    /// uncertainty. Plain File.Exists() silently swallows every kind of failure
-    /// (including access-denied) and returns false for all of them, which is exactly
-    /// what caused real installed programs to be misreported as orphaned when
-    /// UltraUninstaller wasn't running elevated. This checks explicitly for
-    /// "not found" and treats every other outcome - including access denied - as
-    /// "cannot confirm, so don't flag it".
-    /// </summary>
     private static bool IsConfidentlyMissing(string path)
     {
-        // A bare file name like "rundll32.exe" or "ctfmon.exe" is found through the
-        // system PATH, not the current folder. Checking it as a relative path made
-        // Windows' own tools (and every ClickOnce app, which uninstalls via rundll32)
-        // look "missing". Without a full path we can't be sure - so never flag it.
         if (!Path.IsPathFullyQualified(path))
             return false;
 
@@ -238,7 +240,7 @@ public sealed class RegistryCleanerService
         try
         {
             using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return false; // It opened, so it definitely exists.
+            return false;
         }
         catch (FileNotFoundException)
         {
@@ -250,15 +252,15 @@ public sealed class RegistryCleanerService
         }
         catch (UnauthorizedAccessException)
         {
-            return false; // Exists but we can't read it (or a permissions issue on the folder) - not evidence of absence.
+            return false;
         }
         catch (IOException)
         {
-            return false; // E.g. a sharing violation because the file is currently in use - proof it exists.
+            return false;
         }
         catch
         {
-            return false; // Any other unexpected failure: fail safe toward NOT flagging.
+            return false;
         }
     }
 
@@ -283,11 +285,10 @@ public sealed class RegistryCleanerService
                 var (rawExePath, _) = InstallerTypeDetector.SplitCommandLine(rawCommand);
 
                 if (string.IsNullOrWhiteSpace(rawExePath) || !rawExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    continue; // Couldn't resolve a clear .exe path - don't guess, don't flag.
+                    continue;
 
                 var exePath = Environment.ExpandEnvironmentVariables(rawExePath);
 
-                // Only flag entries we can confidently resolve to a specific .exe that's provably gone.
                 if (!IsConfidentlyMissing(exePath))
                     continue;
 
@@ -310,43 +311,43 @@ public sealed class RegistryCleanerService
         return issues;
     }
 
-    /// <summary>
-    /// Checks the three well-documented structural hijack techniques: Image File
-    /// Execution Options Debugger redirection, Winlogon Shell/Userinit tampering,
-    /// and a non-empty AppInit_DLLs. Each has essentially no legitimate use in a
-    /// normal consumer Windows install, which is exactly why they're safe to check
-    /// unconditionally rather than needing per-app corroboration like the orphan
-    /// checks do.
-    /// </summary>
     private static IReadOnlyList<RegistryIssue> ScanSecurityReviewIssues()
     {
         var issues = new List<RegistryIssue>();
 
-        // --- Image File Execution Options: Debugger redirection ---
-        using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-        using (var ifeoKey = baseKey.OpenSubKey(IfeoSubPath))
+        // --- Image File Execution Options: Debugger redirection (64-bit & WOW6432Node) ---
+        var ifeoViews = new[]
         {
-            if (ifeoKey is not null)
-            {
-                foreach (var exeName in ifeoKey.GetSubKeyNames())
-                {
-                    using var exeKey = ifeoKey.OpenSubKey(exeName);
-                    var debugger = exeKey?.GetValue("Debugger") as string;
-                    if (string.IsNullOrWhiteSpace(debugger))
-                        continue;
+            (RegistryView.Registry64, RegistryScope.LocalMachine64, IfeoSubPath64),
+            (RegistryView.Registry32, RegistryScope.LocalMachine32OnWow64, IfeoSubPathWow),
+        };
 
-                    issues.Add(new RegistryIssue
-                    {
-                        Category = RegistryIssueCategory.SecurityReview,
-                        DisplayName = $"Image File Execution Options: {exeName}",
-                        Reason = L.F("Windows will launch \"{0}\" instead of {1} whenever it's run. This exact technique (Debugger redirection) is a well-known way to hijack system tools; legitimate software almost never uses it. Review before removing.", debugger, exeName),
-                        Evidence = debugger,
-                        Scope = RegistryScope.LocalMachine64,
-                        FullRegistryPath = $@"HKEY_LOCAL_MACHINE\{IfeoSubPath}\{exeName}",
-                        ParentKeyPath = $@"{IfeoSubPath}\{exeName}",
-                        ValueNameToDelete = "Debugger",
-                    });
-                }
+        foreach (var (view, scope, subPath) in ifeoViews)
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            using var ifeoKey = baseKey.OpenSubKey(subPath);
+            if (ifeoKey is null)
+                continue;
+
+            foreach (var exeName in ifeoKey.GetSubKeyNames())
+            {
+                using var exeKey = ifeoKey.OpenSubKey(exeName);
+                var debugger = exeKey?.GetValue("Debugger") as string;
+                if (string.IsNullOrWhiteSpace(debugger))
+                    continue;
+
+                var labelSuffix = scope == RegistryScope.LocalMachine32OnWow64 ? " (32-bit)" : string.Empty;
+                issues.Add(new RegistryIssue
+                {
+                    Category = RegistryIssueCategory.SecurityReview,
+                    DisplayName = $"Image File Execution Options: {exeName}{labelSuffix}",
+                    Reason = L.F("Windows will launch \"{0}\" instead of {1} whenever it's run. This exact technique (Debugger redirection) is a well-known way to hijack system tools; legitimate software almost never uses it. Review before removing.", debugger, exeName),
+                    Evidence = debugger,
+                    Scope = scope,
+                    FullRegistryPath = $@"HKEY_LOCAL_MACHINE\{subPath}\{exeName}",
+                    ParentKeyPath = $@"{subPath}\{exeName}",
+                    ValueNameToDelete = "Debugger",
+                });
             }
         }
 
@@ -389,38 +390,38 @@ public sealed class RegistryCleanerService
             }
         }
 
-        // --- AppInit_DLLs ---
-        using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-        using (var windowsKey = baseKey.OpenSubKey(WindowsNtSubPath))
+        // --- AppInit_DLLs (64-bit & WOW6432Node) ---
+        var appInitViews = new[]
         {
+            (RegistryView.Registry64, RegistryScope.LocalMachine64, WindowsNtSubPath64, "AppInit_DLLs"),
+            (RegistryView.Registry32, RegistryScope.LocalMachine32OnWow64, WindowsNtSubPathWow, "AppInit_DLLs (32-bit)"),
+        };
+
+        foreach (var (view, scope, subPath, label) in appInitViews)
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            using var windowsKey = baseKey.OpenSubKey(subPath);
             var appInitDlls = windowsKey?.GetValue("AppInit_DLLs") as string;
-            if (!string.IsNullOrWhiteSpace(appInitDlls))
+            if (string.IsNullOrWhiteSpace(appInitDlls))
+                continue;
+
+            issues.Add(new RegistryIssue
             {
-                issues.Add(new RegistryIssue
-                {
-                    Category = RegistryIssueCategory.SecurityReview,
-                    DisplayName = "AppInit_DLLs",
-                    Reason = L.F("\"{0}\" is set to load into nearly every program that starts on this system. This mechanism is deprecated and almost never used legitimately today - it's a classic DLL injection technique. Review before clearing.", appInitDlls),
-                    Evidence = appInitDlls,
-                    Scope = RegistryScope.LocalMachine64,
-                    FullRegistryPath = $@"HKEY_LOCAL_MACHINE\{WindowsNtSubPath}",
-                    ParentKeyPath = WindowsNtSubPath,
-                    ValueNameToDelete = "AppInit_DLLs",
-                    CorrectedValueData = string.Empty,
-                });
-            }
+                Category = RegistryIssueCategory.SecurityReview,
+                DisplayName = label,
+                Reason = L.F("\"{0}\" is set to load into nearly every program that starts on this system. This mechanism is deprecated and almost never used legitimately today - it's a classic DLL injection technique. Review before clearing.", appInitDlls),
+                Evidence = appInitDlls,
+                Scope = scope,
+                FullRegistryPath = $@"HKEY_LOCAL_MACHINE\{subPath}",
+                ParentKeyPath = subPath,
+                ValueNameToDelete = "AppInit_DLLs",
+                CorrectedValueData = string.Empty,
+            });
         }
 
         return issues;
     }
 
-    /// <summary>
-    /// Checks each Run-at-startup command against a short list of well-documented
-    /// "living off the land" abuse patterns (encoded PowerShell, mshta/regsvr32/
-    /// certutil fetching from a URL). This is pattern matching, not a malware
-    /// signature database - real, specific, and low-noise, but still just a
-    /// pattern, so every hit is framed as something to review, not a verdict.
-    /// </summary>
     private static IReadOnlyList<RegistryIssue> ScanSuspiciousStartupCommands()
     {
         var issues = new List<RegistryIssue>();
@@ -439,8 +440,8 @@ public sealed class RegistryCleanerService
                 if (runKey.GetValue(valueName) is not string rawCommand || string.IsNullOrWhiteSpace(rawCommand))
                     continue;
 
-                var match = SuspiciousCommandPatterns.FirstOrDefault(p => p.IsMatch(rawCommand));
-                if (match.Label is null)
+                var label = MatchSuspiciousCommandLabel(rawCommand);
+                if (label is null)
                     continue;
 
                 var hiveName = hive == RegistryHive.LocalMachine ? "HKEY_LOCAL_MACHINE" : "HKEY_CURRENT_USER";
@@ -449,7 +450,7 @@ public sealed class RegistryCleanerService
                 {
                     Category = RegistryIssueCategory.SuspiciousStartupCommand,
                     DisplayName = valueName,
-                    Reason = L.F("This startup entry uses {0}: {1}", match.Label, rawCommand),
+                    Reason = L.F("This startup entry uses {0}: {1}", label, rawCommand),
                     Evidence = rawCommand,
                     Scope = scope,
                     FullRegistryPath = $@"{hiveName}\{subPath}",
@@ -462,11 +463,6 @@ public sealed class RegistryCleanerService
         return issues;
     }
 
-    /// <summary>
-    /// Windows' normal Userinit value, built from the real system folder - Windows is not
-    /// always on C:, and comparing against a hard-coded "C:\Windows\..." flagged (and would
-    /// have "reset" to a wrong path) every system installed on another drive.
-    /// </summary>
     private static string DefaultUserinit => Path.Combine(Environment.SystemDirectory, "userinit.exe") + ",";
 
     private static bool IsDefaultShell(string value)

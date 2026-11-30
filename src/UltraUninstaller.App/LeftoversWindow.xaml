@@ -1,0 +1,56 @@
+<Window x:Class="UltraUninstaller.App.LeftoversWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:l="clr-namespace:UltraUninstaller.App"
+        Title="{l:Tr 'Leftover files found - UltraUninstaller'}"
+        Height="480" Width="780"
+        MinHeight="360" MinWidth="540"
+        WindowStartupLocation="CenterOwner"
+        PreviewKeyDown="Window_PreviewKeyDown">
+
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="HeaderText" Grid.Row="0" TextWrapping="Wrap" Margin="0,0,0,8"
+                   AutomationProperties.Name="{l:Tr 'Leftover summary'}"/>
+
+        <ListView x:Name="LeftoversListView" Grid.Row="1"
+                  AutomationProperties.Name="{l:Tr 'Leftover folders and shortcuts'}"
+                  SelectionMode="Extended"
+                  VirtualizingPanel.IsVirtualizing="False"
+                  SelectionChanged="LeftoversListView_SelectionChanged">
+            <ListView.View>
+                <GridView>
+                    <GridViewColumn Header="{l:Tr 'Type'}" Width="140" DisplayMemberBinding="{Binding KindDisplay}"/>
+                    <GridViewColumn Header="{l:Tr 'Path'}" Width="480" DisplayMemberBinding="{Binding Path}"/>
+                    <GridViewColumn Header="{l:Tr 'Size'}" Width="100" DisplayMemberBinding="{Binding SizeDisplay}"/>
+                </GridView>
+            </ListView.View>
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="AutomationProperties.Name" Value="{Binding AutomationName}"/>
+                </Style>
+            </ListView.ItemContainerStyle>
+        </ListView>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,8">
+            <Button x:Name="RemoveSelectedButton" Content="{l:Tr '_Remove selected leftovers'}" Click="RemoveSelectedButton_Click"
+                    AutomationProperties.Name="{l:Tr 'Remove selected leftover items'}"/>
+            <Button x:Name="SelectAllButton" Content="{l:Tr 'Select _all'}" Click="SelectAllButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Select all leftover items'}"/>
+            <Button x:Name="SkipButton" Content="{l:Tr '_Keep all (skip)'}" Click="SkipButton_Click"
+                    Style="{StaticResource SecondaryButtonStyle}"
+                    AutomationProperties.Name="{l:Tr 'Keep all leftover items and close'}"/>
+        </StackPanel>
+
+        <TextBlock x:Name="StatusText" Grid.Row="3" FontWeight="Bold"
+                   AutomationProperties.Name="{l:Tr 'Current status'}"
+                   AutomationProperties.LiveSetting="Assertive"/>
+    </Grid>
+</Window>

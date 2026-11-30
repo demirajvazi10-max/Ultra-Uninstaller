@@ -20,4 +20,6 @@ public sealed class RegistryNodeListItem
     public string DetailsDisplay => Node.Kind == RegistryNodeKind.SubKey
         ? $"{L.N(Node.ChildSubKeyCount ?? 0, "{0} subkey", "{0} subkeys")}, {L.N(Node.ChildValueCount ?? 0, "{0} value", "{0} values")}"
         : Node.DataPreview ?? string.Empty;
+
+    public string AutomationName => $"{Name}, {KindDisplay}, {DetailsDisplay}";
 }

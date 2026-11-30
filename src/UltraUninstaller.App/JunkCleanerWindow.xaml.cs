@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using UltraUninstaller.Core.Localization;
 using UltraUninstaller.Core.Models;
 using UltraUninstaller.Core.Services;
@@ -16,6 +18,20 @@ public partial class JunkCleanerWindow : Window
     {
         InitializeComponent();
         ResultsListView.ItemsSource = _items;
+        ResultsListView.PreviewMouseRightButtonDown += ResultsListView_PreviewMouseRightButtonDown;
+    }
+
+    private void ResultsListView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var dep = (DependencyObject)e.OriginalSource;
+        while (dep is not null && dep is not ListViewItem)
+            dep = VisualTreeHelper.GetParent(dep);
+
+        if (dep is ListViewItem { IsSelected: false } item)
+        {
+            ResultsListView.SelectedItems.Clear();
+            item.IsSelected = true;
+        }
     }
 
     private async void ScanButton_Click(object sender, RoutedEventArgs e) => await ScanAsync();
@@ -31,37 +47,12 @@ public partial class JunkCleanerWindow : Window
         _items.Clear();
         StepLogList.Items.Clear();
 
-        var progressWindow = new ScanProgressWindow { Owner = this };
-        progressWindow.ReportProgressText(L.T("Starting scan..."));
-
-        var progress = new Progress<string>(message =>
-        {
-            progressWindow.ReportProgressText(message);
-            SetStatus(message);
-        });
-
-        var scanTask = _cleaner.ScanAsync(progress, progressWindow.Cts.Token);
-
-        var dialogWasShown = false;
-
-        _ = scanTask.ContinueWith(_ =>
-        {
-            if (dialogWasShown)
-            {
-                try { progressWindow.Close(); }
-                catch { /* Already closing/closed - nothing more to do. */ }
-            }
-        }, TaskScheduler.FromCurrentSynchronizationContext());
-
-        if (!scanTask.IsCompleted)
-        {
-            dialogWasShown = true;
-            progressWindow.ShowDialog();
-        }
-
         try
         {
-            var categories = await scanTask;
+            var categories = await ScanProgressWindow.RunWithTextProgressAsync(
+                this,
+                L.T("Starting scan..."),
+                (progress, ct) => _cleaner.ScanAsync(progress, ct));
 
             foreach (var category in categories)
                 _items.Add(new JunkCategoryListItem(category));
@@ -187,8 +178,5 @@ public partial class JunkCleanerWindow : Window
         SetStatus(L.F("Done. Freed about {0} across {1} of {2}.", freedDisplay, cleanedItems.Count, L.N(selected.Count, "{0} category", "{0} categories")));
     }
 
-    private void SetStatus(string message)
-    {
-        LiveAnnouncer.Announce(StatusText, message);
-    }
+    private void SetStatus(string message) => LiveAnnouncer.Announce(StatusText, message);
 }
